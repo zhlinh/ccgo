@@ -312,12 +312,8 @@ target/android/
 运行项目测试。
 
 ```bash
-ccgo test [OPTIONS] [PLATFORM]
+ccgo test [OPTIONS]
 ```
-
-### 参数
-
-- `[PLATFORM]` - 测试平台（默认：当前）
 
 ### 选项
 
@@ -325,7 +321,20 @@ ccgo test [OPTIONS] [PLATFORM]
 |--------|-------------|
 | `--filter <PATTERN>` | 运行匹配模式的测试 |
 | `--verbose` | 详细测试输出 |
-| `--no-fail-fast` | 失败后继续运行测试 |
+| `--build-only` | 构建测试但不运行 |
+| `--run-only` | 仅运行已有测试，不构建或自动 fetch |
+| `--list` | 列出已有测试，不构建或自动 fetch |
+| `--no-fetch` | 跳过构建前自动获取缺失的项目依赖 |
+| `--ide-project` | 获取所需依赖并生成测试 IDE 项目 |
+
+默认在构建测试前检查 `CCGO.toml` 声明的依赖，并对缺失依赖执行与 `ccgo build` 相同的自动 fetch；获取失败时在 CMake configure 之前终止。`--build-only` 和 `--ide-project` 同样会自动获取依赖；已安装的依赖不会因这项检查重复获取。使用 `--no-fetch` 可在离线或已准备好依赖的 CI 环境中跳过该步骤。此流程负责项目声明的依赖，GoogleTest 本身的获取仍由项目 CMake 配置决定。
+
+macOS 测试默认 deployment target 与 native macOS 构建一致（`10.15`），不再写死为 `10.9`。需要其他版本时可显式设置：
+
+```toml
+[platforms.macos]
+min_version = "12.0"
+```
 
 ### 示例
 

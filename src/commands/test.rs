@@ -67,6 +67,10 @@ pub struct TestCommand {
     #[arg(long)]
     pub run_only: bool,
 
+    /// Skip automatic fetching of missing project dependencies before building tests
+    #[arg(long)]
+    pub no_fetch: bool,
+
     /// Number of parallel jobs for building
     #[arg(short, long)]
     pub jobs: Option<usize>,
@@ -153,6 +157,13 @@ impl TestCommand {
         Ok(())
     }
 
+    fn fetch_dependencies(&self, project_root: &Path, config: &CcgoConfig, verbose: bool) -> Result<()> {
+        if self.no_fetch || self.list || (self.run_only && !self.ide_project) {
+            return Ok(());
+        }
+        crate::commands::fetch::auto_fetch_if_needed(project_root, config, verbose)
+    }
+
     pub fn execute(self, verbose: bool) -> Result<()> {
         // Load project configuration
         let config = CcgoConfig::load()?;
@@ -160,6 +171,8 @@ impl TestCommand {
 
         let sanitizer = self.sanitizer_kind();
         self.validate_profile_name()?;
+
+        self.fetch_dependencies(&project_root, &config, verbose)?;
 
         let release = self.release; // mode is CLI-only; profile.release is never applied
         let profile_name = self.profile.clone();
@@ -177,6 +190,7 @@ impl TestCommand {
             ide_project: self.ide_project,
             release,
             native_only: false,
+            no_fetch: self.no_fetch,
             toolchain: WindowsToolchain::All,
             verbose,
             dev: false,

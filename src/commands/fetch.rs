@@ -120,6 +120,45 @@ struct FetchContext<'a> {
     completed: Vec<String>,
 }
 
+/// Run `ccgo fetch` for a project directory if any declared deps are missing.
+///
+/// Mirrors cargo's behaviour: dependencies are resolved and downloaded
+/// automatically before a build without a separate `cargo fetch` step.
+pub(crate) fn auto_fetch_if_needed(
+    project_root: &Path,
+    config: &CcgoConfig,
+    verbose: bool,
+) -> Result<()> {
+    let missing: Vec<&str> = config
+        .dependencies
+        .iter()
+        .filter(|dep| !project_root.join(".ccgo/deps").join(&dep.name).exists())
+        .map(|dep| dep.name.as_str())
+        .collect();
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    eprintln!(
+        "📦 Missing dependencies: {}. Running ccgo fetch...",
+        missing.join(", ")
+    );
+
+    FetchCommand {
+        dependency: None,
+        force: false,
+        platform: None,
+        clean_cache: false,
+        copy: false,
+        locked: false,
+        conflict_strategy: crate::commands::fetch::ConflictStrategy::default(),
+        workspace: false,
+        package: None,
+    }
+    .execute_project(project_root, verbose)
+}
+
 impl FetchCommand {
     /// Execute the install command
     pub fn execute(self, verbose: bool) -> Result<()> {
@@ -130,13 +169,18 @@ impl FetchCommand {
             return self.execute_workspace_install(&current_dir, verbose);
         }
 
-        Self::print_workspace_notice(&current_dir);
+        self.execute_project(&current_dir, verbose)
+    }
+
+    /// Fetch for an explicit project without changing the process working directory.
+    pub(crate) fn execute_project(self, project_root: &Path, _verbose: bool) -> Result<()> {
+        Self::print_workspace_notice(project_root);
 
         println!("{}", "=".repeat(80));
         println!("CCGO Install - Install Project Dependencies");
         println!("{}", "=".repeat(80));
 
-        let project_dir = current_dir;
+        let project_dir = project_root.to_path_buf();
         let ccgo_home = Self::get_ccgo_home();
 
         println!("\nProject directory: {}", project_dir.display());
@@ -149,7 +193,8 @@ impl FetchCommand {
 
         // Load CCGO.toml
         println!("\n📖 Reading dependencies from CCGO.toml...");
-        let config = CcgoConfig::load().context("Failed to load CCGO.toml")?;
+        let config = CcgoConfig::load_from(project_dir.join("CCGO.toml"))
+            .context("Failed to load CCGO.toml")?;
 
         // Load existing lockfile
         let existing_lockfile = Lockfile::load(&project_dir)?;

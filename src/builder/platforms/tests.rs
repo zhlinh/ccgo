@@ -61,7 +61,13 @@ impl TestsBuilder {
 
         // Add macOS specific flags
         if cfg!(target_os = "macos") {
-            flags.push("-DCMAKE_OSX_DEPLOYMENT_TARGET:STRING=10.9".to_string());
+            let minimum = ctx.config.platforms.as_ref()
+                .and_then(|platforms| platforms.macos.as_ref())
+                .and_then(|macos| macos.min_version.as_deref())
+                .unwrap_or(
+                    crate::builder::toolchains::xcode::ApplePlatform::MacOS.min_deployment_target(),
+                );
+            flags.push(format!("-DCMAKE_OSX_DEPLOYMENT_TARGET:STRING={minimum}"));
             flags.push("-DENABLE_BITCODE=0".to_string());
         }
 

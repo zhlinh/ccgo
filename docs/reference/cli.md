@@ -312,12 +312,8 @@ target/android/
 Run project tests.
 
 ```bash
-ccgo test [OPTIONS] [PLATFORM]
+ccgo test [OPTIONS]
 ```
-
-### Arguments
-
-- `[PLATFORM]` - Platform to test on (default: current)
 
 ### Options
 
@@ -325,7 +321,20 @@ ccgo test [OPTIONS] [PLATFORM]
 |--------|-------------|
 | `--filter <PATTERN>` | Run tests matching pattern |
 | `--verbose` | Verbose test output |
-| `--no-fail-fast` | Continue running tests after failure |
+| `--build-only` | Build tests without running them |
+| `--run-only` | Run existing tests without building or auto-fetching |
+| `--list` | List existing tests without building or auto-fetching |
+| `--no-fetch` | Skip automatic fetching of missing project dependencies |
+| `--ide-project` | Fetch required dependencies and generate a test IDE project |
+
+Before building tests, ccgo checks dependencies declared in `CCGO.toml` and uses the same automatic fetch as `ccgo build` for missing dependencies. Fetch failures stop execution before CMake configure. This also applies to `--build-only` and `--ide-project`; installed dependencies do not trigger another fetch through this check. Use `--no-fetch` in offline or pre-provisioned CI environments. This handles declared project dependencies; fetching GoogleTest itself remains the responsibility of the project's CMake configuration.
+
+The default macOS test deployment target now matches native macOS builds (`10.15`), replacing the hard-coded `10.9`. Override it explicitly when needed:
+
+```toml
+[platforms.macos]
+min_version = "12.0"
+```
 
 ### Examples
 
