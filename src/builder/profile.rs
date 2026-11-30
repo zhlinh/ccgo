@@ -14,6 +14,7 @@ pub struct ResolvedCmake {
     pub arguments: Vec<String>,
     pub c_flags: Vec<String>,
     pub cpp_flags: Vec<String>,
+    pub directory_options: Vec<crate::config::DirectoryOptions>,
 }
 
 /// Resolved dep-linkage hints from a profile scope.
@@ -105,11 +106,13 @@ fn apply_cmake(acc: &mut ResolvedCmake, layer: &ProfileCmake) {
             acc.arguments = layer.arguments.clone();
             acc.c_flags = layer.c_flags.clone();
             acc.cpp_flags = layer.cpp_flags.clone();
+            acc.directory_options = layer.directory_options.clone();
         }
         MergeStrategy::Extend => {
             acc.arguments.extend_from_slice(&layer.arguments);
             acc.c_flags.extend_from_slice(&layer.c_flags);
             acc.cpp_flags.extend_from_slice(&layer.cpp_flags);
+            acc.directory_options.extend_from_slice(&layer.directory_options);
         }
     }
 }

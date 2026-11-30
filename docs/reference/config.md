@@ -955,3 +955,32 @@ CCGO validates `CCGO.toml` when parsing. Common errors:
 - [Quick Start](../getting-started/quickstart.md) - Quick start guide
 - [Project Structure](../getting-started/project-structure.md) - Project organization
 - [Dependency Management](../features/dependency-management.md) - Managing dependencies
+
+## Per-directory compiler options
+
+Use `directory_options` to append compiler options to C/C++ source files in selected directories, for example to relax warnings in vendored code. This feature requires CMake 3.19 or newer.
+
+```toml
+[[build.cmake.directory_options]]
+path = "src/third_party/rapidjson"
+recursive = true
+cpp_flags = ["-Wno-error=unused-but-set-variable"]
+
+[[platforms.ios.build.cmake.directory_options]]
+path = "src/legacy"
+recursive = false
+c_flags = ["-Wno-error=deprecated-declarations"]
+cpp_flags = ["-Wno-error=deprecated-declarations"]
+```
+
+- `path` names an existing directory relative to the project root containing `CCGO.toml`. Absolute paths, parent traversal (`..`), and globs are not supported.
+- `recursive` defaults to `true`. With `false`, only source files directly inside the directory match.
+- `c_flags` applies to C and `cpp_flags` to C++. Each array item is one compiler argument; spaces are supported, semicolons, `>` and CMake generator expressions are rejected.
+- Matching rules append in declaration order. Path boundaries are respected: `src/foo` does not match `src/foobar`. Source properties apply in each target's CMake directory, including sources shared across subdirectories and upstream adapter builds.
+- Merge order is global build, global profile, platform build, platform profile. Profiles accept the same array under `[profile.NAME.cmake]` and `[profile.NAME.platforms.ios.build.cmake]`; profile inheritance follows the existing `merge = "replace" / "extend"` behavior.
+
+Prefer `-Wno-error=xxx` to retain diagnostics. `-Wno-xxx` suppresses the warning entirely. Flags are compiler-specific; use platform rules for Clang/GCC versus MSVC.
+
+Matching uses the source file being compiled. If a business `.cpp` includes a third-party `writer.h`, configuring only the header directory does not relax warnings for that translation unit: configure the directory containing the `.cpp`. Target sources expressed through generator expressions are currently skipped.
+
+Rules apply at the end of configure. After editing or removing rules, run `ccgo build` to configure again; no manual build-directory cleanup is needed. The feature uses `CMAKE_PROJECT_INCLUDE` and preserves other project includes explicitly supplied through CMake `-D` arguments.

@@ -317,11 +317,13 @@ impl BuildContext {
                     b.cmake.c_flags.extend_from_slice(&san_rp.cmake.c_flags);
                     b.cmake.cpp_flags.extend_from_slice(&san_rp.cmake.cpp_flags);
                     b.cmake.arguments.extend_from_slice(&san_rp.cmake.arguments);
+                    b.cmake.directory_options.extend_from_slice(&san_rp.cmake.directory_options);
                     for (plat, san_cmake) in &san_rp.platform_cmake {
                         let acc = b.platform_cmake.entry(plat.clone()).or_default();
                         acc.c_flags.extend_from_slice(&san_cmake.c_flags);
                         acc.cpp_flags.extend_from_slice(&san_cmake.cpp_flags);
                         acc.arguments.extend_from_slice(&san_cmake.arguments);
+                        acc.directory_options.extend_from_slice(&san_cmake.directory_options);
                     }
                 } else {
                     base = Some(san_rp);
@@ -974,6 +976,7 @@ impl BuildContext {
                 arguments: rp.cmake.arguments.clone(),
                 c_flags: rp.cmake.c_flags.clone(),
                 cpp_flags: rp.cmake.cpp_flags.clone(),
+                directory_options: rp.cmake.directory_options.clone(),
                 ..Default::default()
             })
             .unwrap_or_default();
@@ -1022,6 +1025,7 @@ impl BuildContext {
                 arguments: rc.arguments.clone(),
                 c_flags: rc.c_flags.clone(),
                 cpp_flags: rc.cpp_flags.clone(),
+                directory_options: rc.directory_options.clone(),
                 ..Default::default()
             })
             .unwrap_or_default();
@@ -1044,6 +1048,13 @@ impl BuildContext {
                 profile_global.c_flags,
                 platform_cfg.c_flags,
                 profile_plat.c_flags,
+            ]
+            .concat(),
+            directory_options: [
+                global.directory_options,
+                profile_global.directory_options,
+                platform_cfg.directory_options,
+                profile_plat.directory_options,
             ]
             .concat(),
             cpp_flags: [
@@ -1700,6 +1711,41 @@ arguments = ["-DPROFILE=1"]
         let cmake_cfg = ctx.cmake_user_config("linux");
         assert!(cmake_cfg.arguments.contains(&"-DGLOBAL=1".to_string()));
         assert!(cmake_cfg.arguments.contains(&"-DPROFILE=1".to_string()));
+    }
+
+    #[test]
+    fn directory_options_merge_global_profile_platform() {
+        let config = crate::config::CcgoConfig::parse(r#"
+[package]
+name = "fixture"
+version = "1.0.0"
+[[build.cmake.directory_options]]
+path = "global"
+[[profile.base.cmake.directory_options]]
+path = "base"
+[profile.child]
+inherits = "base"
+[profile.child.cmake]
+merge = "extend"
+[[profile.child.cmake.directory_options]]
+path = "child"
+recursive = false
+[[platforms.android.build.cmake.directory_options]]
+path = "android"
+[[profile.child.platforms.android.build.cmake.directory_options]]
+path = "profile-android"
+"#).unwrap();
+        let profile = crate::builder::profile::resolve_profile("child", &config.profile).unwrap();
+        let mut ctx = make_ctx(bare_options(), config);
+        ctx.resolved_profile = Some(profile);
+        let config = ctx.cmake_user_config("android");
+        assert_eq!(
+            config.directory_options.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["global", "base", "child", "android", "profile-android"]
+        );
+        assert!(config.directory_options[0].recursive);
+        assert!(!config.directory_options[2].recursive);
+        assert_eq!(ctx.cmake_user_config("linux").directory_options.len(), 3);
     }
 
     #[test]

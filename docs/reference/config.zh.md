@@ -950,3 +950,32 @@ CCGO 在解析时验证 `CCGO.toml`。常见错误：
 - [快速入门](../getting-started/quickstart.zh.md) - 快速入门指南
 - [项目结构](../getting-started/project-structure.zh.md) - 项目组织结构
 - [依赖管理](../features/dependency-management.zh.md) - 管理依赖
+
+## 按源码目录配置编译选项
+
+使用 `directory_options` 为指定目录的 C/C++ 源文件追加编译选项，适合第三方代码和历史代码的 warning 豁免。启用此功能需要 CMake 3.19 或更高版本。
+
+```toml
+[[build.cmake.directory_options]]
+path = "src/third_party/rapidjson"
+recursive = true
+cpp_flags = ["-Wno-error=unused-but-set-variable"]
+
+[[platforms.ios.build.cmake.directory_options]]
+path = "src/legacy"
+recursive = false
+c_flags = ["-Wno-error=deprecated-declarations"]
+cpp_flags = ["-Wno-error=deprecated-declarations"]
+```
+
+- `path` 是相对于 `CCGO.toml` 项目根目录的已有目录，不能使用绝对路径、`..` 或 glob。
+- `recursive` 默认 `true`；设为 `false` 时只匹配该目录直接包含的源文件。
+- `c_flags` 只应用于 C，`cpp_flags` 只应用于 C++。每个数组元素是一项编译参数，支持包含空格，不接受分号、`>` 或 CMake generator expression。
+- 所有匹配规则按声明顺序追加，不影响其他目录。`src/foo` 不会匹配 `src/foobar`。选项通过 source 属性应用，覆盖跨 CMake 子目录使用同一源文件的情况，也适用于 upstream CMake 适配构建。
+- 合并顺序是全局 build、全局 profile、平台 build、平台 profile。Profile 支持 `[profile.NAME.cmake]` 和 `[profile.NAME.platforms.ios.build.cmake]` 下的同名数组；profile 继承遵循现有 `merge = "replace" / "extend"` 规则。
+
+建议优先使用 `-Wno-error=xxx` 保留诊断；`-Wno-xxx` 会完全关闭对应 warning。选项依赖编译器，请用平台规则区分 Clang/GCC 与 MSVC。
+
+匹配的是编译单元的源码路径。若业务目录的 `.cpp` 包含第三方 `writer.h`，只配置头文件所在目录不会豁免该编译单元，需要配置包含它的源码目录。由 generator expression 指定的 target source 暂不参与目录匹配。
+
+规则在 configure 结束时应用；修改或删除规则后运行 `ccgo build` 重新 configure 即可，无需手动清理构建目录。此功能通过 `CMAKE_PROJECT_INCLUDE` 接入，并保留通过 CMake `-D` 参数显式传入的其他 project include。

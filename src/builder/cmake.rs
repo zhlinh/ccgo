@@ -65,6 +65,8 @@ pub struct CMakeConfig {
     /// None = auto-discover; Some(vec![]) = suppress; Some(paths) = include these files.
     user_cmake_files: Option<Vec<PathBuf>>,
     upstream: bool,
+    directory_options: Vec<crate::config::DirectoryOptions>,
+    project_root: PathBuf,
 }
 
 impl CMakeConfig {
@@ -73,7 +75,8 @@ impl CMakeConfig {
         let platform = ctx.options.target.to_string().to_lowercase();
         let config = ctx.cmake_user_config(&platform);
         let Some(source) = config.source_dir else {
-            return Self::new(ctx.project_root.clone(), build_dir);
+            return Self::new(ctx.project_root.clone(), build_dir)
+                .directory_options(ctx.project_root.clone(), config.directory_options);
         };
         let mut cmake = Self::new(build_dir.join("ccgo-adapter"), build_dir)
             .variable(
@@ -96,6 +99,8 @@ impl CMakeConfig {
             )
             .variable("CCGO_PROJECT_ROOT", ctx.project_root.to_string_lossy())
             .user_cmake_files(ctx.cmake_user_files(&platform));
+        cmake.directory_options = config.directory_options;
+        cmake.project_root = ctx.project_root.clone();
         cmake.upstream = true;
         cmake
     }
@@ -108,6 +113,103 @@ impl CMakeConfig {
             build_type: BuildType::Release,
             ..Default::default()
         }
+    }
+
+    fn directory_options(
+        mut self,
+        root: PathBuf,
+        rules: Vec<crate::config::DirectoryOptions>,
+    ) -> Self {
+        self.project_root = root;
+        self.directory_options = rules;
+        self
+    }
+
+    fn prepare_directory_options(&self, cmd: &mut Command) -> Result<()> {
+        let hook = self.build_dir.join("ccgo-directory-options.cmake");
+        if self.directory_options.is_empty() && !hook.exists() {
+            return Ok(());
+        }
+        // Keep writing an empty hook after rules are removed, including on reconfigure.
+        let mut script = String::new();
+        if !self.directory_options.is_empty() {
+            script.push_str("include_guard(GLOBAL)\nif(CMAKE_VERSION VERSION_LESS 3.19)\n message(FATAL_ERROR \"ccgo directory_options requires CMake 3.19+\")\nendif()\n");
+            script.push_str(include_str!("directory_options.cmake"));
+        }
+        for (index, rule) in self.directory_options.iter().enumerate() {
+            self.append_directory_rule(&mut script, index, rule)?;
+        }
+        if !self.directory_options.is_empty() {
+            script.push_str(&format!("set(_ccgo_rule_count {})\ncmake_language(DEFER DIRECTORY \"${{CMAKE_SOURCE_DIR}}\" CALL _ccgo_apply_directory_options)\n", self.directory_options.len()));
+        }
+        // Wrap existing includes rather than passing a list (older CMake expects one file).
+        let mut includes = String::new();
+        for arg in cmd.get_args() {
+            if let Some((key, value)) = arg.to_str().and_then(|s| s.split_once('=')) {
+                if key.split(':').next() == Some("-DCMAKE_PROJECT_INCLUDE") {
+                    includes.clear();
+                    for file in value.split(';').filter(|s| !s.is_empty()) {
+                        if std::path::Path::new(file) != hook {
+                            includes.push_str(&format!("include({})\n", cmake_literal(file)));
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::write(&hook, format!("{includes}{script}"))?;
+        cmd.arg(format!(
+            "-DCMAKE_PROJECT_INCLUDE:FILEPATH={}",
+            hook.display()
+        ));
+        Ok(())
+    }
+
+    fn append_directory_rule(
+        &self,
+        script: &mut String,
+        index: usize,
+        rule: &crate::config::DirectoryOptions,
+    ) -> Result<()> {
+        let relative = std::path::Path::new(&rule.path);
+        if rule.path.is_empty()
+            || relative.is_absolute()
+            || relative
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!(
+                "directory_options.path must be a nonempty project-relative path without '..': {}",
+                rule.path
+            );
+        }
+        let path = self.project_root.join(relative);
+        if !path.is_dir() {
+            bail!(
+                "directory_options directory does not exist: {}",
+                path.display()
+            );
+        }
+        let path = path.canonicalize()?;
+        script.push_str(&format!(
+            "set(_ccgo_rule_{index}_path {})\nset(_ccgo_rule_{index}_recursive {})\n",
+            cmake_literal(&path.to_string_lossy().replace('\\', "/")),
+            if rule.recursive { "TRUE" } else { "FALSE" }
+        ));
+        for (language, flags) in [("C", &rule.c_flags), ("CXX", &rule.cpp_flags)] {
+            script.push_str(&format!("set(_ccgo_rule_{index}_{language})\n"));
+            for flag in flags {
+                if flag.contains(';') || flag.contains("$<") || flag.contains('>') {
+                    bail!(
+                        "directory_options flags cannot contain ';', '>' or generator expressions"
+                    );
+                }
+                script.push_str(&format!(
+                    "list(APPEND _ccgo_rule_{index}_{language} {})\n",
+                    cmake_literal(flag)
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Set the build type
@@ -259,6 +361,7 @@ impl CMakeConfig {
             || !self.user_c_flags.is_empty()
             || !self.user_cpp_flags.is_empty()
             || self.user_cmake_files.is_some()
+            || !self.directory_options.is_empty()
         {
             println!("   📋 Custom CMake settings from CCGO.toml:");
             if !self.user_arguments.is_empty() {
@@ -269,6 +372,12 @@ impl CMakeConfig {
             }
             if !self.user_cpp_flags.is_empty() {
                 println!("      cpp_flags : [{}]", self.user_cpp_flags.join(", "));
+            }
+            for rule in &self.directory_options {
+                println!(
+                    "      directory : {} (recursive={}), c_flags={:?}, cpp_flags={:?}",
+                    rule.path, rule.recursive, rule.c_flags, rule.cpp_flags
+                );
             }
             if let Some(files) = &self.user_cmake_files {
                 if files.is_empty() {
@@ -387,6 +496,7 @@ impl CMakeConfig {
         // cmake settings were picked up.
         self.print_user_settings();
         self.apply_user_settings(&mut cmd);
+        self.prepare_directory_options(&mut cmd)?;
 
         if self.verbose {
             eprintln!("Running: {:?}", cmd);
@@ -504,4 +614,107 @@ pub fn cmake_version() -> Option<String> {
         .next()
         .and_then(|line| line.strip_prefix("cmake version "))
         .map(|v| v.to_string())
+}
+
+fn cmake_literal(value: &str) -> String {
+    let mut equals = String::new();
+    while value.contains(&format!("]{equals}]")) {
+        equals.push('=');
+    }
+    format!("[{equals}[{value}]{equals}]")
+}
+
+#[cfg(test)]
+mod directory_options_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn directory_options_compile_and_reconfigure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source space");
+        let build = temp.path().join("build space");
+        for dir in ["vendor/deep", "vendor-other", "module"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("CMakeLists.txt"),
+            r#"
+cmake_minimum_required(VERSION 3.19)
+project(directory_options C CXX)
+if(NOT USER_HOOK_LOADED)
+ message(FATAL_ERROR "User hook was lost")
+endif()
+add_library(main STATIC vendor/a.cpp vendor/c.c vendor/deep/b.cpp vendor-other/d.cpp)
+add_subdirectory(module)
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("module/CMakeLists.txt"),
+            "add_library(other STATIC ../vendor/a.cpp)\n",
+        )
+        .unwrap();
+        for (file, contents) in [
+            ("vendor/a.cpp", "#if !defined(CPP_RULE) || !defined(DIRECT_RULE) || defined(C_RULE)\n#error bad_cpp_flags\n#endif\nint a;\n"),
+            ("vendor/c.c", "#if !defined(C_RULE) || defined(CPP_RULE)\n#error bad_c_flags\n#endif\nint c;\n"),
+            ("vendor/deep/b.cpp", "#if !defined(CPP_RULE) || defined(DIRECT_RULE)\n#error bad_recursive_flags\n#endif\nint b;\n"),
+            ("vendor-other/d.cpp", "#if defined(CPP_RULE) || defined(DIRECT_RULE) || defined(C_RULE)\n#error bad_boundary\n#endif\nint d;\n"),
+        ] { std::fs::write(root.join(file), contents).unwrap(); }
+        let config: crate::config::CcgoConfig = crate::config::CcgoConfig::parse(
+            r#"
+[package]
+name = "fixture"
+version = "1.0.0"
+[[build.cmake.directory_options]]
+path = "vendor"
+c_flags = ["-DC_RULE"]
+cpp_flags = ["-DCPP_RULE"]
+[[build.cmake.directory_options]]
+path = "vendor"
+recursive = false
+cpp_flags = ["-DDIRECT_RULE"]
+"#,
+        )
+        .unwrap();
+        let user_hook = root.join("user hook.cmake");
+        std::fs::write(&user_hook, "set(USER_HOOK_LOADED ON)\n").unwrap();
+        let rules = config.build.unwrap().cmake.unwrap().directory_options;
+        let mut cmake = CMakeConfig::new(root.clone(), build.clone())
+            .directory_options(root, rules)
+            .variable("CMAKE_EXPORT_COMPILE_COMMANDS", "ON")
+            .variable("CMAKE_PROJECT_INCLUDE", user_hook.to_string_lossy());
+        cmake.configure().unwrap();
+        cmake.build().unwrap();
+        let commands = std::fs::read_to_string(build.join("compile_commands.json")).unwrap();
+        assert!(commands.contains("-DCPP_RULE"));
+        cmake.directory_options.clear();
+        cmake.configure().unwrap();
+        let commands = std::fs::read_to_string(build.join("compile_commands.json")).unwrap();
+        assert!(!commands.contains("-DCPP_RULE"));
+    }
+
+    #[test]
+    fn directory_options_reject_invalid_paths_and_flags() {
+        let temp = tempfile::tempdir().unwrap();
+        for (path, flags) in [
+            ("../escape", vec![]),
+            ("/absolute", vec![]),
+            ("missing", vec![]),
+            (".", vec!["a;b".into()]),
+        ] {
+            let cmake = CMakeConfig::new(temp.path().into(), temp.path().into()).directory_options(
+                temp.path().into(),
+                vec![crate::config::DirectoryOptions {
+                    path: path.into(),
+                    recursive: true,
+                    c_flags: flags,
+                    cpp_flags: vec![],
+                }],
+            );
+            assert!(cmake
+                .prepare_directory_options(&mut Command::new("cmake"))
+                .is_err());
+        }
+    }
 }

@@ -72,6 +72,63 @@
       "type": "object",
       "description": "Build configuration",
       "properties": {
+        "cmake": {
+          "type": "object",
+          "properties": {
+            "arguments": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "c_flags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "cpp_flags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "directory_options": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "path"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Existing directory relative to project root; no parent traversal or globs."
+                  },
+                  "recursive": {
+                    "type": "boolean",
+                    "default": true
+                  },
+                  "c_flags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "cpp_flags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "description": "Source directory compiler options; requires CMake 3.19+."
+            }
+          }
+        },
         "cmake_minimum_version": {
           "type": "string",
           "description": "Minimum CMake version required",
@@ -236,6 +293,47 @@
         "conan": { "$ref": "#/definitions/conanPublish" }
       }
     },
+    "profile": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "cmake": {
+            "allOf": [
+              {
+                "$ref": "#/properties/build/properties/cmake"
+              },
+              {
+                "properties": {
+                  "merge": {
+                    "enum": [
+                      "replace",
+                      "extend"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "platforms": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "build": {
+                  "type": "object",
+                  "properties": {
+                    "cmake": {
+                      "$ref": "#/properties/build/properties/cmake"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "workspace": {
       "type": "object",
       "description": "Workspace configuration for monorepos",
@@ -262,6 +360,7 @@
     "genericPlatform": {
       "type": "object",
       "properties": {
+        "build": { "type": "object", "properties": { "cmake": { "$ref": "#/properties/build/properties/cmake" } } },
         "enabled": {
           "type": "boolean",
           "description": "Enable this platform",

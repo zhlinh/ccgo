@@ -53,6 +53,7 @@ impl SanitizerKind {
                 arguments: self.cmake_arguments(),
                 c_flags: flags.clone(),
                 cpp_flags: flags,
+                ..Default::default()
             },
             ..ResolvedProfile::default()
         }

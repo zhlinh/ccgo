@@ -1151,6 +1151,25 @@ pub struct CmakeUserConfig {
     /// Example: `["-fexceptions", "-frtti"]`
     #[serde(default)]
     pub cpp_flags: Vec<String>,
+    #[serde(default)]
+    pub directory_options: Vec<DirectoryOptions>,
+}
+
+/// Compiler options for source files beneath a project-relative directory.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryOptions {
+    pub path: String,
+    #[serde(default = "directory_options_recursive")]
+    pub recursive: bool,
+    #[serde(default)]
+    pub c_flags: Vec<String>,
+    #[serde(default)]
+    pub cpp_flags: Vec<String>,
+}
+
+fn directory_options_recursive() -> bool {
+    true
 }
 
 /// How a profile list field merges with its inherited parent.
@@ -1184,6 +1203,8 @@ pub struct ProfileCmake {
     pub c_flags: Vec<String>,
     #[serde(default)]
     pub cpp_flags: Vec<String>,
+    #[serde(default)]
+    pub directory_options: Vec<DirectoryOptions>,
 }
 
 /// Dependency linkage block inside a profile.
