@@ -67,6 +67,49 @@ pub struct CMakeConfig {
     upstream: bool,
     directory_options: Vec<crate::config::DirectoryOptions>,
     project_root: PathBuf,
+    link_settings: LinkSettings,
+}
+
+#[derive(Debug, Default)]
+struct LinkSettings {
+    libraries: Vec<String>,
+    options: Vec<String>,
+    frameworks: Vec<String>,
+}
+
+impl LinkSettings {
+    fn is_empty(&self) -> bool {
+        self.libraries.is_empty() && self.options.is_empty() && self.frameworks.is_empty()
+    }
+
+    fn append_script(&self, script: &mut String, shared_flags: &str) -> Result<()> {
+        if self.is_empty() && shared_flags.is_empty() {
+            return Ok(());
+        }
+        script.push_str(&format!(
+            "set(CCGO_CMAKE_SHARED_LINKER_FLAGS {})\n",
+            cmake_literal(shared_flags)
+        ));
+        script.push_str(include_str!("link_settings.cmake"));
+        for (name, values) in [
+            ("libraries", &self.libraries),
+            ("options", &self.options),
+            ("frameworks", &self.frameworks),
+        ] {
+            script.push_str(&format!("set(_ccgo_link_{name})\n"));
+            for value in values {
+                if value.is_empty() || value.contains(';') {
+                    bail!("CMake link {name} entries must be nonempty and cannot contain ';'");
+                }
+                script.push_str(&format!(
+                    "list(APPEND _ccgo_link_{name} {})\n",
+                    cmake_literal(value)
+                ));
+            }
+        }
+        script.push_str("cmake_language(DEFER DIRECTORY \"${CMAKE_SOURCE_DIR}\" CALL _ccgo_apply_link_settings)\n");
+        Ok(())
+    }
 }
 
 impl CMakeConfig {
@@ -74,9 +117,16 @@ impl CMakeConfig {
     pub fn for_project(ctx: &super::BuildContext, build_dir: PathBuf) -> Self {
         let platform = ctx.options.target.to_string().to_lowercase();
         let config = ctx.cmake_user_config(&platform);
+        let link_settings = LinkSettings {
+            libraries: config.link_libraries,
+            options: config.link_options,
+            frameworks: config.frameworks,
+        };
         let Some(source) = config.source_dir else {
-            return Self::new(ctx.project_root.clone(), build_dir)
+            let mut cmake = Self::new(ctx.project_root.clone(), build_dir)
                 .directory_options(ctx.project_root.clone(), config.directory_options);
+            cmake.link_settings = link_settings;
+            return cmake;
         };
         let mut cmake = Self::new(build_dir.join("ccgo-adapter"), build_dir)
             .variable(
@@ -99,6 +149,7 @@ impl CMakeConfig {
             )
             .variable("CCGO_PROJECT_ROOT", ctx.project_root.to_string_lossy())
             .user_cmake_files(ctx.cmake_user_files(&platform));
+        cmake.link_settings = link_settings;
         cmake.directory_options = config.directory_options;
         cmake.project_root = ctx.project_root.clone();
         cmake.upstream = true;
@@ -125,15 +176,20 @@ impl CMakeConfig {
         self
     }
 
-    fn prepare_directory_options(&self, cmd: &mut Command) -> Result<()> {
+    fn prepare_target_settings(&self, cmd: &mut Command) -> Result<()> {
         let hook = self.build_dir.join("ccgo-directory-options.cmake");
-        if self.directory_options.is_empty() && !hook.exists() {
+        let shared_flags =
+            cmake_command_definition(cmd, "CMAKE_SHARED_LINKER_FLAGS").unwrap_or_default();
+        let has_settings = !self.directory_options.is_empty()
+            || !self.link_settings.is_empty()
+            || !shared_flags.is_empty();
+        if !has_settings && !hook.exists() {
             return Ok(());
         }
         // Keep writing an empty hook after rules are removed, including on reconfigure.
         let mut script = String::new();
-        if !self.directory_options.is_empty() {
-            script.push_str("include_guard(GLOBAL)\nif(CMAKE_VERSION VERSION_LESS 3.19)\n message(FATAL_ERROR \"ccgo directory_options requires CMake 3.19+\")\nendif()\n");
+        if has_settings {
+            script.push_str("include_guard(GLOBAL)\nif(CMAKE_VERSION VERSION_LESS 3.19)\n message(FATAL_ERROR \"ccgo directory/link settings require CMake 3.19+\")\nendif()\n");
             script.push_str(include_str!("directory_options.cmake"));
         }
         for (index, rule) in self.directory_options.iter().enumerate() {
@@ -142,6 +198,8 @@ impl CMakeConfig {
         if !self.directory_options.is_empty() {
             script.push_str(&format!("set(_ccgo_rule_count {})\ncmake_language(DEFER DIRECTORY \"${{CMAKE_SOURCE_DIR}}\" CALL _ccgo_apply_directory_options)\n", self.directory_options.len()));
         }
+        self.link_settings
+            .append_script(&mut script, &shared_flags)?;
         // Wrap existing includes rather than passing a list (older CMake expects one file).
         let mut includes = String::new();
         for arg in cmd.get_args() {
@@ -356,13 +414,17 @@ impl CMakeConfig {
         Ok(())
     }
 
-    fn print_user_settings(&self) {
-        if !self.user_arguments.is_empty()
+    fn has_user_settings(&self) -> bool {
+        !self.user_arguments.is_empty()
             || !self.user_c_flags.is_empty()
             || !self.user_cpp_flags.is_empty()
             || self.user_cmake_files.is_some()
             || !self.directory_options.is_empty()
-        {
+            || !self.link_settings.is_empty()
+    }
+
+    fn print_user_settings(&self) {
+        if self.has_user_settings() {
             println!("   📋 Custom CMake settings from CCGO.toml:");
             if !self.user_arguments.is_empty() {
                 println!("      arguments : [{}]", self.user_arguments.join(", "));
@@ -372,6 +434,11 @@ impl CMakeConfig {
             }
             if !self.user_cpp_flags.is_empty() {
                 println!("      cpp_flags : [{}]", self.user_cpp_flags.join(", "));
+            }
+            if !self.link_settings.is_empty() {
+                println!("      link_libraries: {:?}", self.link_settings.libraries);
+                println!("      link_options: {:?}", self.link_settings.options);
+                println!("      frameworks: {:?}", self.link_settings.frameworks);
             }
             for rule in &self.directory_options {
                 println!(
@@ -496,7 +563,7 @@ impl CMakeConfig {
         // cmake settings were picked up.
         self.print_user_settings();
         self.apply_user_settings(&mut cmd);
-        self.prepare_directory_options(&mut cmd)?;
+        self.prepare_target_settings(&mut cmd)?;
 
         if self.verbose {
             eprintln!("Running: {:?}", cmd);
@@ -616,6 +683,26 @@ pub fn cmake_version() -> Option<String> {
         .map(|v| v.to_string())
 }
 
+/// Read the last -D definition before the toolchain can shadow its cache value.
+fn cmake_command_definition(cmd: &Command, name: &str) -> Option<String> {
+    let mut result = None;
+    let mut standalone = false;
+    for arg in cmd.get_args().filter_map(|arg| arg.to_str()) {
+        let definition = if standalone {
+            Some(arg)
+        } else {
+            arg.strip_prefix("-D")
+        };
+        standalone = arg == "-D";
+        if let Some((key, value)) = definition.and_then(|value| value.split_once('=')) {
+            if key.split(':').next() == Some(name) {
+                result = Some(value.to_owned());
+            }
+        }
+    }
+    result
+}
+
 fn cmake_literal(value: &str) -> String {
     let mut equals = String::new();
     while value.contains(&format!("]{equals}]")) {
@@ -625,8 +712,182 @@ fn cmake_literal(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod directory_options_tests {
+mod target_settings_tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn standard_shared_flags_are_restored_without_duplicates() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("CMakeLists.txt"),
+            r#"
+cmake_minimum_required(VERSION 3.19)
+project(probe C)
+add_library(probe SHARED probe.c)
+add_library(probe_static STATIC probe.c)
+add_library(unrelated SHARED probe.c)
+add_executable(consumer probe.c)
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("probe.c"), "int main(void) { return 0; }").unwrap();
+        let marker = root.join("unique linker directory");
+        std::fs::create_dir_all(&marker).unwrap();
+        for override_flags in [true, false] {
+            let build = temp.path().join(format!("build-{override_flags}"));
+            let toolchain = root.join(format!("toolchain-{override_flags}.cmake"));
+            std::fs::write(
+                &toolchain,
+                if override_flags {
+                    "set(CMAKE_SHARED_LINKER_FLAGS \"\")\n"
+                } else {
+                    "# Preserve standard cache flags.\n"
+                },
+            )
+            .unwrap();
+            let arguments = format!(
+                "-DCMAKE_SHARED_LINKER_FLAGS:STRING=-L\"{}\" -lm",
+                marker.display()
+            );
+            let mut cmake = CMakeConfig::new(root.clone(), build.clone())
+                .generator("Unix Makefiles")
+                .toolchain_file(toolchain)
+                .user_arguments(vec![arguments]);
+            cmake.configure().unwrap();
+            cmake.build().unwrap();
+            let link =
+                std::fs::read_to_string(build.join("CMakeFiles/probe.dir/link.txt")).unwrap();
+            assert_eq!(link.matches("unique linker directory").count(), 1, "{link}");
+            assert_eq!(link.matches("-lm").count(), 1, "{link}");
+            for target in ["consumer", "probe_static"] {
+                let link = std::fs::read_to_string(
+                    build.join(format!("CMakeFiles/{target}.dir/link.txt")),
+                )
+                .unwrap();
+                assert!(!link.contains("unique linker directory"), "{link}");
+            }
+            let unrelated =
+                std::fs::read_to_string(build.join("CMakeFiles/unrelated.dir/link.txt")).unwrap();
+            assert_eq!(
+                unrelated.contains("unique linker directory"),
+                !override_flags
+            );
+            if override_flags {
+                cmake.user_arguments.clear();
+                cmake.configure().unwrap();
+                let link =
+                    std::fs::read_to_string(build.join("CMakeFiles/probe.dir/link.txt")).unwrap();
+                assert!(!link.contains("unique linker directory"));
+            }
+        }
+    }
+
+    #[test]
+    fn standard_shared_flags_definition_uses_last_value() {
+        let mut command = Command::new("cmake");
+        command.args([
+            "-DCMAKE_SHARED_LINKER_FLAGS=old",
+            "-D",
+            "CMAKE_SHARED_LINKER_FLAGS:STRING=new",
+        ]);
+        assert_eq!(
+            cmake_command_definition(&command, "CMAKE_SHARED_LINKER_FLAGS").as_deref(),
+            Some("new")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn link_settings_survive_toolchain_override_and_reconfigure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source space");
+        let build = temp.path().join("build space");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("CMakeLists.txt"),
+            r#"
+cmake_minimum_required(VERSION 3.19)
+project(probe C)
+add_library(provider STATIC provider.c)
+set_property(TARGET provider PROPERTY POSITION_INDEPENDENT_CODE ON)
+add_library(probe SHARED probe.c)
+add_library(wrapped ALIAS probe)
+# Exercise upstream projects that use the plain target_link_libraries signature.
+target_link_libraries(probe m)
+add_library(probe_static STATIC probe.c)
+add_library(unrelated SHARED unrelated.c)
+add_executable(consumer main.c)
+target_link_libraries(consumer PRIVATE probe_static)
+"#,
+        )
+        .unwrap();
+        for (file, content) in [
+            ("provider.c", "int provided(void) { return 42; }"),
+            (
+                "probe.c",
+                "int provided(void); int probe(void) { return provided(); }",
+            ),
+            ("unrelated.c", "int unrelated(void) { return 0; }"),
+            (
+                "main.c",
+                "int probe(void); int main(void) { return probe() == 42 ? 0 : 1; }",
+            ),
+        ] {
+            std::fs::write(root.join(file), content).unwrap();
+        }
+        let toolchain = root.join("override.cmake");
+        // Reproduce ios.toolchain.cmake's normal-variable shadowing of -D cache flags.
+        std::fs::write(&toolchain, "set(CMAKE_SHARED_LINKER_FLAGS \"\")\n").unwrap();
+        let marker = root.join("custom link directory");
+        std::fs::create_dir_all(&marker).unwrap();
+        let mut cmake = CMakeConfig::new(root.clone(), build.clone())
+            .generator("Unix Makefiles")
+            .toolchain_file(toolchain);
+        cmake.link_settings = LinkSettings {
+            libraries: vec!["provider".into()],
+            options: vec![format!("-L{}", marker.display())],
+            frameworks: if cfg!(target_os = "macos") {
+                vec!["CoreFoundation".into()]
+            } else {
+                vec![]
+            },
+        };
+        cmake.configure().unwrap();
+        cmake.build().unwrap();
+        assert!(Command::new(build.join("consumer"))
+            .status()
+            .unwrap()
+            .success());
+        for target in ["probe", "consumer"] {
+            let link =
+                std::fs::read_to_string(build.join(format!("CMakeFiles/{target}.dir/link.txt")))
+                    .unwrap();
+            assert!(link.contains("libprovider.a"), "{link}");
+            assert!(link.contains("custom link directory"), "{link}");
+            if cfg!(target_os = "macos") {
+                assert!(link.contains("-framework CoreFoundation"), "{link}");
+            }
+        }
+        let unrelated =
+            std::fs::read_to_string(build.join("CMakeFiles/unrelated.dir/link.txt")).unwrap();
+        assert!(!unrelated.contains("libprovider.a"));
+        assert!(!unrelated.contains("custom link directory"));
+        cmake = cmake.variable("CCGO_UPSTREAM_TARGET", "wrapped");
+        cmake.configure().unwrap();
+        let link = std::fs::read_to_string(build.join("CMakeFiles/probe.dir/link.txt")).unwrap();
+        assert!(link.contains("libprovider.a"));
+        let consumer =
+            std::fs::read_to_string(build.join("CMakeFiles/consumer.dir/link.txt")).unwrap();
+        assert!(!consumer.contains("libprovider.a"));
+        cmake.link_settings = LinkSettings::default();
+        cmake.configure().unwrap();
+        let link = std::fs::read_to_string(build.join("CMakeFiles/probe.dir/link.txt")).unwrap();
+        assert!(!link.contains("libprovider.a"));
+        assert!(!link.contains("custom link directory"));
+    }
 
     #[test]
     #[cfg(unix)]
@@ -695,6 +956,17 @@ cpp_flags = ["-DDIRECT_RULE"]
     }
 
     #[test]
+    fn link_settings_reject_empty_and_list_entries() {
+        for value in ["", "resolv;other"] {
+            let settings = LinkSettings {
+                libraries: vec![value.into()],
+                ..Default::default()
+            };
+            assert!(settings.append_script(&mut String::new(), "").is_err());
+        }
+    }
+
+    #[test]
     fn directory_options_reject_invalid_paths_and_flags() {
         let temp = tempfile::tempdir().unwrap();
         for (path, flags) in [
@@ -713,7 +985,7 @@ cpp_flags = ["-DDIRECT_RULE"]
                 }],
             );
             assert!(cmake
-                .prepare_directory_options(&mut Command::new("cmake"))
+                .prepare_target_settings(&mut Command::new("cmake"))
                 .is_err());
         }
     }

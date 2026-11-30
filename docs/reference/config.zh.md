@@ -979,3 +979,41 @@ cpp_flags = ["-Wno-error=deprecated-declarations"]
 匹配的是编译单元的源码路径。若业务目录的 `.cpp` 包含第三方 `writer.h`，只配置头文件所在目录不会豁免该编译单元，需要配置包含它的源码目录。由 generator expression 指定的 target source 暂不参与目录匹配。
 
 规则在 configure 结束时应用；修改或删除规则后运行 `ccgo build` 重新 configure 即可，无需手动清理构建目录。此功能通过 `CMAKE_PROJECT_INCLUDE` 接入，并保留通过 CMake `-D` 参数显式传入的其他 project include。
+
+## 自定义链接库、选项和 Apple frameworks
+
+通过原生字段设置最终 SDK target 的链接依赖，不需要修改全局 CMake 模板或编写注入脚本：
+
+```toml
+[platforms.ios.build.cmake]
+link_libraries = ["resolv", "z"]
+frameworks = ["Security", "SystemConfiguration"]
+link_options = ["LINKER:-dead_strip"]
+```
+
+| 字段 | 内容 | 生效范围 |
+| --- | --- | --- |
+| `link_libraries` | 系统库名、已有 CMake target 名或库文件绝对路径 | 最终 SDK target |
+| `link_options` | 每个元素是一项链接选项，支持 CMake `LINKER:` / `SHELL:` 和 generator expression | 动态库直接应用；静态库通过 interface 传给同一 CMake 构建中的消费者 |
+| `frameworks` | Apple framework 名，不带 `-framework` 前缀 | Apple 最终 SDK target；其他平台报错 |
+
+也可以放在 `[build.cmake]`、`[profile.NAME.cmake]` 或 `[profile.NAME.platforms.ios.build.cmake]`。合并顺序为全局 build、全局 profile、平台 build、平台 profile；profile 继承仍遵循 `merge = "replace" / "extend"`。所有列表按顺序追加，每项必须非空且不能包含分号。选项是否可用取决于目标平台和链接器。
+
+启用此功能需要 CMake 3.19+。设置在 configure 结束时追加到 target 的 `LINK_LIBRARIES` / `LINK_OPTIONS` 属性，不依赖 `CMAKE_SHARED_LINKER_FLAGS` 等全局变量，因此不受 iOS 工具链覆盖这些变量的影响，也不会把设置加到其他模块子库。与目录级编译选项共用 project hook，并保留显式传入的其他 `CMAKE_PROJECT_INCLUDE` 脚本。
+
+常规模板作用于最终静态/动态 SDK target；upstream 适配作用于 `build.cmake.target` 指定的 target（支持 alias）。自定义根 CMake 项目需要使用与项目同名或 `<项目名>_static` 的 target，或提供 `STATIC_TARGET` / `SHARED_TARGET` 变量；没有匹配的 target 会报错。
+
+静态库通过 interface 声明这些依赖，但不会将系统库或额外归档自动打包进 `.a`。独立分发 SDK ZIP / XCFramework 时，这些设置不会自动写入 CocoaPods、SPM 等发布元数据；外部消费者仍需声明相应链接依赖。修改或删除配置后重新运行 `ccgo build` 即可。
+
+也兼容使用者直接填写标准 `CMAKE_SHARED_LINKER_FLAGS`，无需改用 ccgo 专用变量：
+
+```toml
+[platforms.ios.build.cmake]
+arguments = ["-DCMAKE_SHARED_LINKER_FLAGS:STRING=-lresolv"]
+```
+
+ccgo 在工具链执行前保存本次 configure 命令中的标准变量值，内部通过 `CCGO_CMAKE_SHARED_LINKER_FLAGS` 传给 configure 结束时的处理。如果目标所在目录的全局 linker flags 或 target 的 `LINK_FLAGS` 已保留整段原值，则不重复添加；否则追加到最终 shared SDK target 的 `LINK_FLAGS`。因此 iOS/tvOS/watchOS 工具链的普通 `set()` 覆盖不会丢掉该配置。支持 `-DNAME=value`、`-DNAME:STRING=value` 和分开的 `"-D", "NAME=value"` 参数形式，重复定义以最后一项为准，带引号的参数保持原样。
+
+这个兼容机制只补偿 `CMAKE_SHARED_LINKER_FLAGS`，不把它应用于静态库或可执行程序。标准变量原有的全局作用域仍然保留：未覆盖它的工具链会把它应用到其他 shared target；需要严格限制到最终 SDK target 时使用原生 `link_libraries` / `link_options`。其他任意 `-D` 变量仍遵循 CMake 和工具链本身的行为。
+
+复杂自定义仍可通过 `[platforms.ios.build]` 的 `cmake_file` 注入脚本；注意该字段与 `cmake` 同级，并不位于 `[platforms.ios.build.cmake]` 内。显式配置 `cmake_file` 会关闭根 `CCGO.cmake` 的自动发现；若需要两者，另在 `[build]` 中显式设置 `cmake_file = "CCGO.cmake"`。

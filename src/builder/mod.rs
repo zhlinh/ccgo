@@ -316,12 +316,18 @@ impl BuildContext {
                     // Sanitizer always extends, never replaces, the profile cmake flags.
                     b.cmake.c_flags.extend_from_slice(&san_rp.cmake.c_flags);
                     b.cmake.cpp_flags.extend_from_slice(&san_rp.cmake.cpp_flags);
+                    b.cmake.link_libraries.extend_from_slice(&san_rp.cmake.link_libraries);
+                    b.cmake.link_options.extend_from_slice(&san_rp.cmake.link_options);
+                    b.cmake.frameworks.extend_from_slice(&san_rp.cmake.frameworks);
                     b.cmake.arguments.extend_from_slice(&san_rp.cmake.arguments);
                     b.cmake.directory_options.extend_from_slice(&san_rp.cmake.directory_options);
                     for (plat, san_cmake) in &san_rp.platform_cmake {
                         let acc = b.platform_cmake.entry(plat.clone()).or_default();
                         acc.c_flags.extend_from_slice(&san_cmake.c_flags);
                         acc.cpp_flags.extend_from_slice(&san_cmake.cpp_flags);
+                        acc.link_libraries.extend_from_slice(&san_cmake.link_libraries);
+                        acc.link_options.extend_from_slice(&san_cmake.link_options);
+                        acc.frameworks.extend_from_slice(&san_cmake.frameworks);
                         acc.arguments.extend_from_slice(&san_cmake.arguments);
                         acc.directory_options.extend_from_slice(&san_cmake.directory_options);
                     }
@@ -976,6 +982,9 @@ impl BuildContext {
                 arguments: rp.cmake.arguments.clone(),
                 c_flags: rp.cmake.c_flags.clone(),
                 cpp_flags: rp.cmake.cpp_flags.clone(),
+                link_libraries: rp.cmake.link_libraries.clone(),
+                link_options: rp.cmake.link_options.clone(),
+                frameworks: rp.cmake.frameworks.clone(),
                 directory_options: rp.cmake.directory_options.clone(),
                 ..Default::default()
             })
@@ -1025,6 +1034,9 @@ impl BuildContext {
                 arguments: rc.arguments.clone(),
                 c_flags: rc.c_flags.clone(),
                 cpp_flags: rc.cpp_flags.clone(),
+                link_libraries: rc.link_libraries.clone(),
+                link_options: rc.link_options.clone(),
+                frameworks: rc.frameworks.clone(),
                 directory_options: rc.directory_options.clone(),
                 ..Default::default()
             })
@@ -1048,6 +1060,27 @@ impl BuildContext {
                 profile_global.c_flags,
                 platform_cfg.c_flags,
                 profile_plat.c_flags,
+            ]
+            .concat(),
+            link_libraries: [
+                global.link_libraries,
+                profile_global.link_libraries,
+                platform_cfg.link_libraries,
+                profile_plat.link_libraries,
+            ]
+            .concat(),
+            link_options: [
+                global.link_options,
+                profile_global.link_options,
+                platform_cfg.link_options,
+                profile_plat.link_options,
+            ]
+            .concat(),
+            frameworks: [
+                global.frameworks,
+                profile_global.frameworks,
+                platform_cfg.frameworks,
+                profile_plat.frameworks,
             ]
             .concat(),
             directory_options: [
@@ -1719,19 +1752,31 @@ arguments = ["-DPROFILE=1"]
 [package]
 name = "fixture"
 version = "1.0.0"
+[build.cmake]
+link_libraries = ["global"]
+link_options = ["-Lglobal"]
 [[build.cmake.directory_options]]
 path = "global"
+[profile.base.cmake]
+link_libraries = ["base"]
+frameworks = ["Foundation"]
 [[profile.base.cmake.directory_options]]
 path = "base"
 [profile.child]
 inherits = "base"
 [profile.child.cmake]
 merge = "extend"
+link_libraries = ["child"]
+link_options = ["-Lchild"]
 [[profile.child.cmake.directory_options]]
 path = "child"
 recursive = false
+[platforms.android.build.cmake]
+link_libraries = ["android"]
 [[platforms.android.build.cmake.directory_options]]
 path = "android"
+[profile.child.platforms.android.build.cmake]
+link_libraries = ["profile-android"]
 [[profile.child.platforms.android.build.cmake.directory_options]]
 path = "profile-android"
 "#).unwrap();
@@ -1743,6 +1788,12 @@ path = "profile-android"
             config.directory_options.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
             ["global", "base", "child", "android", "profile-android"]
         );
+        assert_eq!(
+            config.link_libraries,
+            ["global", "base", "child", "android", "profile-android"]
+        );
+        assert_eq!(config.link_options, ["-Lglobal", "-Lchild"]);
+        assert_eq!(config.frameworks, ["Foundation"]);
         assert!(config.directory_options[0].recursive);
         assert!(!config.directory_options[2].recursive);
         assert_eq!(ctx.cmake_user_config("linux").directory_options.len(), 3);

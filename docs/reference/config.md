@@ -984,3 +984,41 @@ Prefer `-Wno-error=xxx` to retain diagnostics. `-Wno-xxx` suppresses the warning
 Matching uses the source file being compiled. If a business `.cpp` includes a third-party `writer.h`, configuring only the header directory does not relax warnings for that translation unit: configure the directory containing the `.cpp`. Target sources expressed through generator expressions are currently skipped.
 
 Rules apply at the end of configure. After editing or removing rules, run `ccgo build` to configure again; no manual build-directory cleanup is needed. The feature uses `CMAKE_PROJECT_INCLUDE` and preserves other project includes explicitly supplied through CMake `-D` arguments.
+
+## Custom link libraries, options, and Apple frameworks
+
+Configure dependencies of the final SDK targets directly, without editing global templates or writing an injection script:
+
+```toml
+[platforms.ios.build.cmake]
+link_libraries = ["resolv", "z"]
+frameworks = ["Security", "SystemConfiguration"]
+link_options = ["LINKER:-dead_strip"]
+```
+
+| Field | Contents | Scope |
+| --- | --- | --- |
+| `link_libraries` | System library names, existing CMake target names, or absolute library paths | Final SDK targets |
+| `link_options` | One option per item; CMake `LINKER:`, `SHELL:`, and generator expressions are supported | Applied directly to dynamic targets; static targets pass options to consumers through their interface |
+| `frameworks` | Apple framework names without the `-framework` prefix | Final Apple SDK targets; rejected on other platforms |
+
+The fields also work under `[build.cmake]`, `[profile.NAME.cmake]`, and `[profile.NAME.platforms.ios.build.cmake]`. Merge order is global build, global profile, platform build, platform profile. Profile inheritance honors `merge = "replace" / "extend"`. Lists append in order; entries must be nonempty and cannot contain semicolons. Options must be appropriate for the selected platform and linker.
+
+This feature requires CMake 3.19+. Settings append to target `LINK_LIBRARIES` / `LINK_OPTIONS` properties at the end of configure, independently of global variables such as `CMAKE_SHARED_LINKER_FLAGS`. Toolchain overrides of those variables cannot discard these settings, and unrelated module targets do not receive them. The feature shares the per-directory settings project hook and preserves explicitly supplied `CMAKE_PROJECT_INCLUDE` scripts.
+
+Generated projects configure the final static/shared SDK targets. Upstream adapters configure the target named by `build.cmake.target`, including aliases. Custom root projects must expose targets named after the project or `<project>_static`, or set `STATIC_TARGET` / `SHARED_TARGET`. Configuration fails if no matching target exists.
+
+Static targets declare these dependencies through their interface, without embedding system libraries or additional archives into the `.a`. These settings do not automatically populate CocoaPods, SPM, or other publication metadata when distributing standalone SDK ZIPs / XCFrameworks. External consumers must still declare the required dependencies. Run `ccgo build` again after editing or removing settings.
+
+Standard `CMAKE_SHARED_LINKER_FLAGS` arguments are also supported without requiring a ccgo-specific variable from users:
+
+```toml
+[platforms.ios.build.cmake]
+arguments = ["-DCMAKE_SHARED_LINKER_FLAGS:STRING=-lresolv"]
+```
+
+Before invoking the toolchain, ccgo captures the standard variable from the current configure command and passes it internally as `CCGO_CMAKE_SHARED_LINKER_FLAGS`. At the end of configure, it checks the target directory's global linker flags and the target's `LINK_FLAGS`. If the complete requested value is already retained, it adds nothing; otherwise, it appends the value to the final shared SDK target's `LINK_FLAGS`. This repairs normal-variable shadowing by the iOS/tvOS/watchOS toolchains. Both `-DNAME=value` / `-DNAME:STRING=value` and separate `"-D", "NAME=value"` forms are supported. The last definition wins, and argument quoting is preserved.
+
+This compatibility behavior repairs only `CMAKE_SHARED_LINKER_FLAGS`; it does not apply those flags to static libraries or executables. The standard variable retains its existing global scope: toolchains that preserve it also apply it to unrelated shared targets. Use native `link_libraries` / `link_options` when settings must be limited to final SDK targets. Other arbitrary `-D` variables retain CMake/toolchain behavior.
+
+For advanced scripting, use `cmake_file` under `[platforms.ios.build]`, alongside `cmake`, rather than inside `[platforms.ios.build.cmake]`. An explicit `cmake_file` disables root `CCGO.cmake` auto-discovery; set `cmake_file = "CCGO.cmake"` under `[build]` as well if both scripts are needed.

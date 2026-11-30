@@ -93,6 +93,30 @@
                 "type": "string"
               }
             },
+            "link_libraries": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Libraries or CMake targets for the final SDK targets."
+            },
+            "link_options": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Target link options; unaffected by toolchain linker flag overrides."
+            },
+            "frameworks": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Apple system framework names without the -framework prefix."
+            },
             "directory_options": {
               "type": "array",
               "items": {

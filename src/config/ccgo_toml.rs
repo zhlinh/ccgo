@@ -1153,6 +1153,15 @@ pub struct CmakeUserConfig {
     pub cpp_flags: Vec<String>,
     #[serde(default)]
     pub directory_options: Vec<DirectoryOptions>,
+    /// Libraries or CMake targets linked to the final SDK targets.
+    #[serde(default)]
+    pub link_libraries: Vec<String>,
+    /// Options applied with target_link_options, independent of toolchain flag variables.
+    #[serde(default)]
+    pub link_options: Vec<String>,
+    /// Apple system framework names, without the -framework prefix.
+    #[serde(default)]
+    pub frameworks: Vec<String>,
 }
 
 /// Compiler options for source files beneath a project-relative directory.
@@ -1205,6 +1214,15 @@ pub struct ProfileCmake {
     pub cpp_flags: Vec<String>,
     #[serde(default)]
     pub directory_options: Vec<DirectoryOptions>,
+    /// Libraries or CMake targets linked to the final SDK targets.
+    #[serde(default)]
+    pub link_libraries: Vec<String>,
+    /// Options applied with target_link_options, independent of toolchain flag variables.
+    #[serde(default)]
+    pub link_options: Vec<String>,
+    /// Apple system framework names, without the -framework prefix.
+    #[serde(default)]
+    pub frameworks: Vec<String>,
 }
 
 /// Dependency linkage block inside a profile.

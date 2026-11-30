@@ -893,13 +893,15 @@ else()
             target_compile_options(${SHARED_TARGET} PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
             target_include_directories(${SHARED_TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 
-            # Link required Apple system frameworks (Foundation for ObjC, Security for SSL, etc.)
+            # Link required Apple system frameworks and libraries.
             set(APPLE_FRAMEWORKS
                 "-framework Foundation"
                 "-framework CoreFoundation"
                 "-framework Security"
                 "-framework Network"
                 "-framework SystemConfiguration"
+                # libresolv provides the res_9_* DNS resolver APIs.
+                "resolv"
             )
             if(NOT IOS AND NOT TVOS AND NOT WATCHOS)
                 # macOS-only frameworks

@@ -15,6 +15,9 @@ pub struct ResolvedCmake {
     pub c_flags: Vec<String>,
     pub cpp_flags: Vec<String>,
     pub directory_options: Vec<crate::config::DirectoryOptions>,
+    pub link_libraries: Vec<String>,
+    pub link_options: Vec<String>,
+    pub frameworks: Vec<String>,
 }
 
 /// Resolved dep-linkage hints from a profile scope.
@@ -105,12 +108,18 @@ fn apply_cmake(acc: &mut ResolvedCmake, layer: &ProfileCmake) {
         MergeStrategy::Replace => {
             acc.arguments = layer.arguments.clone();
             acc.c_flags = layer.c_flags.clone();
+            acc.link_libraries = layer.link_libraries.clone();
+            acc.link_options = layer.link_options.clone();
+            acc.frameworks = layer.frameworks.clone();
             acc.cpp_flags = layer.cpp_flags.clone();
             acc.directory_options = layer.directory_options.clone();
         }
         MergeStrategy::Extend => {
             acc.arguments.extend_from_slice(&layer.arguments);
             acc.c_flags.extend_from_slice(&layer.c_flags);
+            acc.link_libraries.extend_from_slice(&layer.link_libraries);
+            acc.link_options.extend_from_slice(&layer.link_options);
+            acc.frameworks.extend_from_slice(&layer.frameworks);
             acc.cpp_flags.extend_from_slice(&layer.cpp_flags);
             acc.directory_options.extend_from_slice(&layer.directory_options);
         }
@@ -291,6 +300,9 @@ mod tests {
             cmake: Some(ProfileCmake {
             merge: MergeStrategy::Replace,
             arguments: vec!["-DA=1".to_string()],
+            link_libraries: vec!["parent".into()],
+            link_options: vec!["-Lparent".into()],
+            frameworks: vec!["Foundation".into()],
             ..Default::default()
         }),
             ..Default::default()
@@ -301,6 +313,7 @@ mod tests {
             cmake: Some(ProfileCmake {
             merge: MergeStrategy::Replace,
             arguments: vec!["-DB=2".to_string()],
+            link_libraries: vec!["child".into()],
             ..Default::default()
         }),
             ..Default::default()
@@ -309,6 +322,9 @@ mod tests {
         let profs = profiles_from(&[("base", base), ("child", child)]);
         let r = resolve_profile("child", &profs).unwrap();
         assert_eq!(r.cmake.arguments, vec!["-DB=2"]);
+        assert_eq!(r.cmake.link_libraries, ["child"]);
+        assert!(r.cmake.link_options.is_empty());
+        assert!(r.cmake.frameworks.is_empty());
     }
 
     #[test]
