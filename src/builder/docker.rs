@@ -767,6 +767,9 @@ fn option_args(options: &BuildOptions) -> String {
             args.push(format!("--stl {stl}"));
         }
     }
+    if matches!(options.target, BuildTarget::Android) && options.abi_jobs > 1 {
+        args.push(format!("--abi-jobs {}", options.abi_jobs));
+    }
     if let Some(jobs) = options.jobs {
         args.push(format!("--jobs {jobs}"));
     }
@@ -840,6 +843,21 @@ fn append_linkage_args(args: &mut Vec<String>, options: &BuildOptions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_docker_forwards_abi_workers_and_total_jobs() {
+        let mut options = BuildOptions {
+            target: BuildTarget::Android,
+            abi_jobs: 3,
+            jobs: Some(12),
+            ..Default::default()
+        };
+        let args = option_args(&options);
+        assert!(args.contains("--abi-jobs 3"));
+        assert!(args.contains("--jobs 12"));
+        options.target = BuildTarget::Linux;
+        assert!(!option_args(&options).contains("--abi-jobs"));
+    }
 
     #[test]
     fn docker_options_forward_release_and_build_mode() {

@@ -57,7 +57,7 @@ fn find_library_file(dir: &Path, main_name: &str, extension: &str) -> Result<Opt
     Ok(None)
 }
 
-fn apply_feature_options(ctx: &BuildContext, mut cmake: CMakeConfig) -> CMakeConfig {
+fn apply_feature_options(ctx: &BuildContext, mut cmake: CMakeConfig) -> Result<CMakeConfig> {
     if let Ok(feature_defines) = ctx.cmake_feature_defines() {
         if !feature_defines.is_empty() {
             cmake = cmake.feature_definitions(&feature_defines);
@@ -69,10 +69,10 @@ fn apply_feature_options(ctx: &BuildContext, mut cmake: CMakeConfig) -> CMakeCon
             }
         }
     }
-    if let Some(cache) = ctx.compiler_cache() {
+    if let Some(cache) = ctx.compiler_cache()? {
         cmake = cmake.compiler_cache(cache);
     }
-    cmake
+    Ok(cmake)
 }
 
 /// iOS platform builder
@@ -273,7 +273,7 @@ impl IosBuilder {
             cmake = cmake.variable("CCGO_DEPENDENCY_LINKAGES", linkages_val);
         }
 
-        cmake = apply_feature_options(ctx, cmake);
+        cmake = apply_feature_options(ctx, cmake)?;
 
         let user = ctx.cmake_user_config("ios");
         cmake = cmake

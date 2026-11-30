@@ -284,7 +284,7 @@ impl LinuxBuilder {
             .jobs(ctx.jobs())
             .verbose(ctx.options.verbose);
 
-        cmake = Self::configure_project_options(cmake, ctx);
+        cmake = Self::configure_project_options(cmake, ctx)?;
 
         // Inject toolchain compiler variables (required for cross-compilation)
         for (key, val) in toolchain.cmake_variables() {
@@ -321,7 +321,7 @@ impl LinuxBuilder {
         Ok(build_dir)
     }
 
-    fn configure_project_options(mut cmake: CMakeConfig, ctx: &BuildContext) -> CMakeConfig {
+    fn configure_project_options(mut cmake: CMakeConfig, ctx: &BuildContext) -> Result<CMakeConfig> {
         // Add CCGO_CMAKE_DIR if available
         if let Some(cmake_dir) = ctx.ccgo_cmake_dir() {
             cmake = cmake.variable("CCGO_CMAKE_DIR", cmake_dir.display().to_string());
@@ -352,11 +352,11 @@ impl LinuxBuilder {
         }
 
         // Add compiler cache if available
-        if let Some(cache) = ctx.compiler_cache() {
+        if let Some(cache) = ctx.compiler_cache()? {
             cmake = cmake.compiler_cache(cache);
         }
 
-        cmake
+        Ok(cmake)
     }
 
     /// Generate IDE project files for Linux

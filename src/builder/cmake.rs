@@ -357,6 +357,19 @@ impl CMakeConfig {
         self
     }
 
+    /// Apply resolved project feature definitions without changing other settings.
+    pub fn project_features(mut self, ctx: &super::BuildContext) -> Self {
+        if let Ok(definitions) = ctx.cmake_feature_defines() {
+            if !definitions.is_empty() {
+                self = self.feature_definitions(&definitions);
+                if ctx.options.verbose {
+                    eprintln!("    Enabled features: {}", definitions.replace(';', ", "));
+                }
+            }
+        }
+        self
+    }
+
     /// Set compiler cache configuration (ccache, sccache)
     pub fn compiler_cache(mut self, cache: super::cache::CacheConfig) -> Self {
         self.compiler_cache = Some(cache);
@@ -518,11 +531,10 @@ impl CMakeConfig {
                     "   🚀 Using {} for compilation caching",
                     cache.cache_type().name()
                 );
-
-                // Add CMake compiler launcher variables
-                for (name, value) in cache.cmake_variables() {
-                    cmd.arg(format!("-D{}={}", name, value));
-                }
+            }
+            // Include empty values to clear launchers retained by CMakeCache.
+            for (name, value) in cache.cmake_variables() {
+                cmd.arg(format!("-D{}={}", name, value));
             }
         }
 
@@ -714,6 +726,35 @@ fn cmake_literal(value: &str) -> String {
 #[cfg(test)]
 mod target_settings_tests {
     use super::*;
+
+    #[test]
+    fn disabling_cache_clears_launchers_from_previous_configure() {
+        let root = tempfile::tempdir().unwrap();
+        let build = root.path().join("build");
+        std::fs::write(root.path().join("CMakeLists.txt"), r#"
+cmake_minimum_required(VERSION 3.18)
+project(cache_probe NONE)
+file(WRITE "${CMAKE_BINARY_DIR}/launchers.txt" "${CMAKE_C_COMPILER_LAUNCHER}|${CMAKE_CXX_COMPILER_LAUNCHER}")
+"#).unwrap();
+        let config = CMakeConfig::new(root.path().into(), build.clone())
+            .variable("CMAKE_C_COMPILER_LAUNCHER", "previous-cache")
+            .variable("CMAKE_CXX_COMPILER_LAUNCHER", "previous-cache");
+        config.configure().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(build.join("launchers.txt")).unwrap(),
+            "previous-cache|previous-cache"
+        );
+        let config = CMakeConfig::new(root.path().into(), build.clone()).compiler_cache(
+            crate::builder::cache::CacheConfig::resolve(Some("none"))
+                .unwrap()
+                .unwrap(),
+        );
+        config.configure().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(build.join("launchers.txt")).unwrap(),
+            "|"
+        );
+    }
 
     #[test]
     #[cfg(unix)]

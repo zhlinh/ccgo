@@ -151,7 +151,9 @@ ccgo build [OPTIONS] <TARGET>
 | `--build-as <TYPE>` | `static`、`shared` 或 `all`（默认：`all`）|
 | `--docker` | 使用 Docker 容器构建 |
 | `--auto-docker` | 当本地构建不可用时自动检测并使用 Docker |
-| `-j, --jobs <N>` | 并行构建作业数 |
+| `-j, --jobs <N>` | 并行构建作业数；Android ABI worker 共享此预算 |
+| `--abi-jobs <N>` | Android ABI 最大并行数，默认 `1` |
+| `--cache <TOOL>` | `auto`（默认）、`ccache`、`sccache` 或 `none` |
 | `--ide-project` | 生成 IDE 项目文件（Xcode、Visual Studio 等）|
 | `--release` | 以发布模式构建（默认：调试）|
 | `--native-only` | 仅构建本地库，跳过 AAR/HAR 打包 |
@@ -160,6 +162,28 @@ ccgo build [OPTIONS] <TARGET>
 | `-F, --features <FEATURES>` | 启用特性（逗号分隔）|
 | `--no-default-features` | 禁用默认特性 |
 | `--all-features` | 启用所有可用特性 |
+
+### Android ABI 并行与编译缓存
+
+```bash
+# 总预算 12 个编译 job，同时构建最多 2 个 ABI（每个 -j6）
+ccgo build android --arch arm64-v8a,armeabi-v7a,x86_64 --release \
+  --abi-jobs 2 -j 12 --cache ccache --analytics
+```
+
+`--abi-jobs` 默认 `1`，仅控制 Android ABI 并行。实际 worker 数不超过请求值、ABI 数和总 `--jobs` 预算；每个 worker 使用 `floor(jobs / workers)` 个编译 job，不会把每个 ABI 都开到完整的 `-j`。configure 阶段串行以保护共享的源码目录生成文件，编译阶段并行；static/shared 两轮、归档和 Gradle 打包仍按阶段执行。并行任务全部收尾后才返回失败，不会在 worker 尚未退出时开始打包。重复 ABI 或同一 ABI 的别名只构建一次。
+
+ccgo 已支持 ccache/sccache，`--cache auto` 默认优先检测 sccache，其次 ccache，没有可用工具时正常构建。显式选择 `--cache ccache` 或 `--cache sccache` 时，工具缺失或无法运行会报错；`--cache none` 会清除之前 configure 留在 CMakeCache 中的 compiler launcher。Docker 构建把参数传入容器，在容器内检测缓存工具。
+
+不同 ABI 不能复用相同目标文件。缓存主要加速相同 ABI、相同编译条件下的后续构建；static/shared 是否命中还取决于宏、PIC、include 和调试信息路径等。查看真实命中统计：
+
+```bash
+ccache --zero-stats
+# 执行构建
+ccache --show-stats
+```
+
+比较 `--abi-jobs 1 -j 12`、`--abi-jobs 2 -j 12` 和 `--abi-jobs 3 -j 12` 时，应使用相同的源码、NDK、构建目录状态和缓存预热条件，同时观察内存峰值。单个 ABI 已占满 CPU 时，并行不保证更快；此功能不会减少首次构建所需的 TU 数量。
 
 ### 平台特定架构
 

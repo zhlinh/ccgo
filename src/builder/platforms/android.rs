@@ -8,7 +8,9 @@
 //! - symbols/android/obj/{arch}/ - unstripped libraries (in symbols archive)
 //! - include/{lib_name}/ - header files
 
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -19,6 +21,45 @@ use crate::builder::toolchains::android_ndk::{AndroidAbi, AndroidNdkToolchain, D
 use crate::builder::toolchains::Toolchain;
 use crate::builder::{BuildContext, BuildResult, PlatformBuilder};
 use crate::commands::build::LinkType;
+
+/// A single budget covers every concurrently running ABI build.
+struct AbiBuildSchedule {
+    workers: usize,
+    jobs_per_build: usize,
+    configure_lock: Mutex<()>,
+}
+
+impl AbiBuildSchedule {
+    fn new(total_jobs: usize, requested_workers: usize, abi_count: usize) -> Result<Self> {
+        if total_jobs == 0 || requested_workers == 0 {
+            bail!("jobs and abi-jobs must be positive");
+        }
+        let workers = requested_workers.min(total_jobs).min(abi_count.max(1));
+        Ok(Self {
+            workers,
+            jobs_per_build: total_jobs / workers,
+            configure_lock: Mutex::new(()),
+        })
+    }
+
+    fn run<T: Send>(
+        &self,
+        abis: &[AndroidAbi],
+        build: impl Fn(AndroidAbi) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        if self.workers == 1 {
+            return abis.iter().map(|abi| build(*abi)).collect();
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.workers)
+            .build()
+            .context("Failed to create Android ABI build workers")?;
+        // Join all workers before returning an error or starting packaging.
+        let results: Vec<Result<T>> =
+            pool.install(|| abis.par_iter().map(|abi| build(*abi)).collect());
+        results.into_iter().collect()
+    }
+}
 
 /// Android platform builder
 pub struct AndroidBuilder;
@@ -48,7 +89,7 @@ impl AndroidBuilder {
         cmake: CMakeConfig,
         build_shared: bool,
         cmake_vars: Vec<(String, String)>,
-    ) -> CMakeConfig {
+    ) -> Result<CMakeConfig> {
         let mut cmake = cmake
             .variable("CCGO_BUILD_STATIC", if build_shared { "OFF" } else { "ON" })
             .variable("CCGO_BUILD_SHARED", if build_shared { "ON" } else { "OFF" })
@@ -93,16 +134,16 @@ impl AndroidBuilder {
             }
         }
 
-        if let Some(cache) = ctx.compiler_cache() {
+        if let Some(cache) = ctx.compiler_cache()? {
             cmake = cmake.compiler_cache(cache);
         }
 
         let user = ctx.cmake_user_config("android");
-        cmake
+        Ok(cmake
             .user_arguments(user.arguments)
             .user_c_flags(user.c_flags)
             .user_cpp_flags(user.cpp_flags)
-            .user_cmake_files(ctx.cmake_user_files("android"))
+            .user_cmake_files(ctx.cmake_user_files("android")))
     }
 
     /// Build for a single ABI
@@ -113,6 +154,7 @@ impl AndroidBuilder {
         abi: AndroidAbi,
         link_type: &str,
         api_level: u32,
+        schedule: &AbiBuildSchedule,
     ) -> Result<PathBuf> {
         let build_dir = ctx
             .cmake_build_dir
@@ -135,7 +177,7 @@ impl AndroidBuilder {
         let cmake = CMakeConfig::for_project(ctx, build_dir.clone())
             .build_type(build_type)
             .install_prefix(install_dir.clone())
-            .jobs(ctx.jobs())
+            .jobs(schedule.jobs_per_build)
             .verbose(ctx.options.verbose);
 
         // Resolve and pass per-dep linkage as a semicolon-separated list of
@@ -161,7 +203,7 @@ impl AndroidBuilder {
             )
         };
 
-        let cmake = self.configure_cmake(ctx, cmake, build_shared, cmake_vars);
+        let cmake = self.configure_cmake(ctx, cmake, build_shared, cmake_vars)?;
 
         let cmake = if let Some(v) = linkages_var {
             cmake.variable("CCGO_DEPENDENCY_LINKAGES", v)
@@ -169,7 +211,16 @@ impl AndroidBuilder {
             cmake
         };
 
-        cmake.configure_build_install()?;
+        {
+            // Generated source-tree CMakeLists are shared across ABI build directories.
+            let _guard = schedule
+                .configure_lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Android configure lock poisoned"))?;
+            cmake.configure()?;
+        }
+        cmake.build()?;
+        cmake.install()?;
 
         Ok(build_dir)
     }
@@ -243,21 +294,29 @@ impl AndroidBuilder {
             eprintln!("Building {} library for Android...", link_type);
         }
 
-        let mut results = Vec::new();
-
         for abi in abis {
+            AndroidNdkToolchain::validate_api_level(*abi, api_level)?;
+        }
+        let schedule = AbiBuildSchedule::new(ctx.jobs(), ctx.options.abi_jobs, abis.len())?;
+        if schedule.workers > 1 {
+            eprintln!(
+                "Android {link_type}: {} ABI workers, {} compile jobs each (total budget {})",
+                schedule.workers,
+                schedule.jobs_per_build,
+                ctx.jobs()
+            );
+        }
+        schedule.run(abis, |abi| {
             if ctx.options.verbose {
                 eprintln!("  Building for {}...", abi.abi_string());
             }
-
-            // Validate API level for this ABI
-            AndroidNdkToolchain::validate_api_level(*abi, api_level)?;
-
-            let install_dir = self.build_abi(ctx, ndk, *abi, link_type, api_level)?;
-            results.push((*abi, install_dir));
-        }
-
-        Ok(results)
+            let install_dir = self
+                .build_abi(ctx, ndk, abi, link_type, api_level, &schedule)
+                .with_context(|| {
+                    format!("Android {link_type}/{} build failed", abi.abi_string())
+                })?;
+            Ok((abi, install_dir))
+        })
     }
 
     /// Copy libraries to archive structure (per-ABI directories)
@@ -735,7 +794,7 @@ impl AndroidBuilder {
         Ok(dest)
     }
 
-/// Clean up the legacy unversioned AAR in the output directory
+    /// Clean up the legacy unversioned AAR in the output directory
     ///
     /// Only `{lib}.aar` — the name ccgo used before versioned names. A blanket
     /// sweep of every `*.aar` used to be safe when the versioned name was
@@ -768,12 +827,7 @@ impl AndroidBuilder {
     /// - Builds AAR with prod flavor: {project}-prod-release.aar
     /// - Renames to: {PROJECT}_ANDROID_SDK-{version}.aar
     /// - Copies to: target/{debug|release}/android/
-    fn build_aar(
-        &self,
-        ctx: &BuildContext,
-        _abis: &[AndroidAbi],
-        output_dir: &Path,
-    ) -> Result<()> {
+    fn build_aar(&self, ctx: &BuildContext, _abis: &[AndroidAbi], output_dir: &Path) -> Result<()> {
         let android_project = ctx.project_root.join("android");
         if !android_project.exists() {
             bail!(
@@ -961,19 +1015,28 @@ impl PlatformBuilder for AndroidBuilder {
 impl AndroidBuilder {
     /// Resolve ABIs from build options
     fn resolve_abis(ctx: &BuildContext) -> Result<Vec<AndroidAbi>> {
-        if ctx.options.architectures.is_empty() {
-            Ok(vec![
+        let mut abis = if ctx.options.architectures.is_empty() {
+            vec![
                 AndroidAbi::Arm64V8a,
                 AndroidAbi::ArmeabiV7a,
                 AndroidAbi::X86_64,
-            ])
+            ]
         } else {
             ctx.options
                 .architectures
                 .iter()
                 .map(|s| Self::parse_abi(s))
-                .collect()
-        }
+                .collect::<Result<Vec<_>>>()?
+        };
+        let mut seen = Vec::new();
+        abis.retain(|abi| {
+            if seen.contains(abi) {
+                return false;
+            }
+            seen.push(*abi);
+            true
+        });
+        Ok(abis)
     }
 
     /// Build static and shared libraries, returning built link types
@@ -1014,7 +1077,7 @@ impl AndroidBuilder {
         Ok(built_link_types)
     }
 
-/// Name the AAR lands under in `target/<mode>/android/`.
+    /// Name the AAR lands under in `target/<mode>/android/`.
     ///
     /// Carries the same variant tail as the SDK archive. Without it a
     /// `--stl c++_static` run and a plain one write the same path and the
@@ -1165,6 +1228,92 @@ impl Default for AndroidBuilder {
 mod tests {
     use super::*;
     use crate::builder::BuildOptions;
+
+    #[test]
+    fn abi_schedule_bounds_total_compile_jobs() {
+        for (jobs, requested, count) in [(12, 3, 3), (12, 2, 3), (13, 3, 3), (2, 8, 3), (12, 8, 1)]
+        {
+            let plan = AbiBuildSchedule::new(jobs, requested, count).unwrap();
+            assert!(plan.workers <= requested.min(count).min(jobs));
+            assert!(plan.jobs_per_build > 0);
+            assert!(plan.workers * plan.jobs_per_build <= jobs);
+        }
+        assert!(AbiBuildSchedule::new(0, 2, 3).is_err());
+        assert!(AbiBuildSchedule::new(12, 0, 3).is_err());
+    }
+
+    #[test]
+    fn abi_schedule_runs_concurrently_and_preserves_order() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        };
+        let abis = [
+            AndroidAbi::Arm64V8a,
+            AndroidAbi::ArmeabiV7a,
+            AndroidAbi::X86_64,
+        ];
+        let plan = AbiBuildSchedule::new(12, 2, abis.len()).unwrap();
+        let barrier = Barrier::new(2);
+        let started = AtomicUsize::new(0);
+        let active_jobs = AtomicUsize::new(0);
+        let peak_jobs = AtomicUsize::new(0);
+        let results = plan
+            .run(&abis, |abi| {
+                let ordinal = started.fetch_add(1, Ordering::SeqCst);
+                let jobs = active_jobs.fetch_add(plan.jobs_per_build, Ordering::SeqCst)
+                    + plan.jobs_per_build;
+                peak_jobs.fetch_max(jobs, Ordering::SeqCst);
+                if ordinal < 2 {
+                    barrier.wait();
+                }
+                active_jobs.fetch_sub(plan.jobs_per_build, Ordering::SeqCst);
+                Ok(abi)
+            })
+            .unwrap();
+        assert_eq!(results, abis);
+        assert_eq!(peak_jobs.load(Ordering::SeqCst), 12);
+        assert_eq!(active_jobs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn abi_schedule_joins_all_builds_before_reporting_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let abis = [
+            AndroidAbi::Arm64V8a,
+            AndroidAbi::ArmeabiV7a,
+            AndroidAbi::X86_64,
+        ];
+        let finished = AtomicUsize::new(0);
+        let plan = AbiBuildSchedule::new(4, 2, abis.len()).unwrap();
+        let result = plan.run(&abis, |abi| {
+            finished.fetch_add(1, Ordering::SeqCst);
+            if abi == AndroidAbi::Arm64V8a {
+                bail!("simulated ABI failure");
+            }
+            Ok(abi)
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("simulated ABI failure"));
+        assert_eq!(finished.load(Ordering::SeqCst), abis.len());
+    }
+
+    #[test]
+    fn abi_aliases_do_not_schedule_the_same_build_directory_twice() {
+        let root = tempfile::tempdir().unwrap();
+        let config = toml::from_str("[package]\nname='demo'\nversion='1.0.0'\n").unwrap();
+        let options = BuildOptions {
+            architectures: vec!["arm64-v8a".into(), "a64".into(), "x86_64".into()],
+            ..Default::default()
+        };
+        let ctx = BuildContext::new(root.path().into(), config, options);
+        assert_eq!(
+            AndroidBuilder::resolve_abis(&ctx).unwrap(),
+            [AndroidAbi::Arm64V8a, AndroidAbi::X86_64]
+        );
+    }
 
     #[test]
     fn native_only_shared_build_skips_gradle_and_aar_symbol_copy() {

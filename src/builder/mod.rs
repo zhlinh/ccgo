@@ -75,6 +75,8 @@ pub struct BuildOptions {
     pub auto_docker: bool,
     /// Number of parallel jobs
     pub jobs: Option<usize>,
+    /// Maximum Android ABIs built concurrently; shares the total jobs budget.
+    pub abi_jobs: usize,
     /// Generate IDE project files
     pub ide_project: bool,
     /// Build in release mode
@@ -137,6 +139,7 @@ impl Default for BuildOptions {
             use_docker: false,
             auto_docker: false,
             jobs: None,
+            abi_jobs: 1,
             ide_project: false,
             release: true,
             native_only: false,
@@ -645,25 +648,9 @@ impl BuildContext {
         None
     }
 
-    /// Get compiler cache configuration based on build options
-    ///
-    /// Returns None if caching is disabled or not available
-    pub fn compiler_cache(&self) -> Option<cache::CacheConfig> {
-        let cache_option = self.options.cache.as_ref()?;
-
-        match cache_option.as_str() {
-            "none" | "disabled" | "off" => None,
-            "auto" => cache::CacheConfig::auto().ok(),
-            "ccache" => cache::CacheConfig::with_type(cache::CacheType::CCache).ok(),
-            "sccache" => cache::CacheConfig::with_type(cache::CacheType::SCache).ok(),
-            _ => {
-                eprintln!(
-                    "⚠️  Unknown cache type '{}', using auto-detection",
-                    cache_option
-                );
-                cache::CacheConfig::auto().ok()
-            }
-        }
+    /// Resolve compiler caching, reporting explicit unavailable selections.
+    pub fn compiler_cache(&self) -> Result<Option<cache::CacheConfig>> {
+        cache::CacheConfig::resolve(self.options.cache.as_deref())
     }
 
     /// Get CCGO.toml configuration hash

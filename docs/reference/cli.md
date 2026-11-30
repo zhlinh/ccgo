@@ -151,7 +151,9 @@ ccgo build [OPTIONS] <TARGET>
 | `--build-as <TYPE>` | `static`, `shared`, or `all` (default: `all`) |
 | `--docker` | Build using Docker container |
 | `--auto-docker` | Auto-detect and use Docker when native build not possible |
-| `-j, --jobs <N>` | Number of parallel build jobs |
+| `-j, --jobs <N>` | Parallel build jobs; Android ABI workers share this budget |
+| `--abi-jobs <N>` | Maximum concurrent Android ABIs; default `1` |
+| `--cache <TOOL>` | `auto` (default), `ccache`, `sccache`, or `none` |
 | `--ide-project` | Generate IDE project files (Xcode, Visual Studio, etc.) |
 | `--release` | Build in release mode (default: debug) |
 | `--native-only` | Build native libraries only, skip AAR/HAR packaging |
@@ -160,6 +162,28 @@ ccgo build [OPTIONS] <TARGET>
 | `-F, --features <FEATURES>` | Enable features (comma-separated) |
 | `--no-default-features` | Disable default features |
 | `--all-features` | Enable all available features |
+
+### Android ABI Parallelism And Compiler Caching
+
+```bash
+# Total budget: 12 compile jobs, at most 2 ABIs at once (-j6 per ABI)
+ccgo build android --arch arm64-v8a,armeabi-v7a,x86_64 --release \
+  --abi-jobs 2 -j 12 --cache ccache --analytics
+```
+
+`--abi-jobs` defaults to `1` and controls only Android ABI concurrency. Worker count is bounded by the requested count, ABI count, and total `--jobs` budget. Each worker gets `floor(jobs / workers)` compile jobs, rather than the full `-j` budget per ABI. Configure runs serially to protect generated files shared in the source tree; compilation runs concurrently. Static/shared rounds, archiving, and Gradle packaging retain their phase ordering. All workers finish before reporting a failure or starting packaging. Duplicate ABIs, including aliases for the same ABI, build only once.
+
+Compiler caching is already integrated. Default `--cache auto` prefers sccache, then ccache, and continues without caching when neither is available. Explicit `--cache ccache` / `--cache sccache` fails if the tool is missing or cannot run. `--cache none` clears compiler launchers retained in CMakeCache from a previous configure. Docker forwards the options and detects cache tools inside the container.
+
+Different ABIs cannot reuse the same object files. Cache benefits primarily come from subsequent builds with the same ABI and compatible compiler inputs. Static/shared hits also depend on macros, PIC, include paths, and debug paths. Inspect actual cache statistics:
+
+```bash
+ccache --zero-stats
+# Run the build
+ccache --show-stats
+```
+
+Compare `--abi-jobs 1 -j 12`, `--abi-jobs 2 -j 12`, and `--abi-jobs 3 -j 12` using identical sources, NDK, build-directory state, and cache warmth, and monitor peak memory. ABI concurrency does not guarantee a speedup if a single ABI already saturates the CPU; it does not reduce the translation units required for a cold build.
 
 ### Platform-Specific Architectures
 

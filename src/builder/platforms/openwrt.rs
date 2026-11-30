@@ -126,7 +126,7 @@ impl OpenwrtBuilder {
             }
         }
 
-        if let Some(cache) = ctx.compiler_cache() {
+        if let Some(cache) = ctx.compiler_cache()? {
             cmake = cmake.compiler_cache(cache);
         }
 

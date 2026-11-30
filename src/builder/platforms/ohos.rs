@@ -94,7 +94,7 @@ impl OhosBuilder {
         cmake: CMakeConfig,
         build_shared: bool,
         cmake_vars: Vec<(String, String)>,
-    ) -> CMakeConfig {
+    ) -> Result<CMakeConfig> {
         let mut cmake = cmake
             .variable("CCGO_BUILD_STATIC", if build_shared { "OFF" } else { "ON" })
             .variable("CCGO_BUILD_SHARED", if build_shared { "ON" } else { "OFF" })
@@ -132,16 +132,16 @@ impl OhosBuilder {
             }
         }
 
-        if let Some(cache) = ctx.compiler_cache() {
+        if let Some(cache) = ctx.compiler_cache()? {
             cmake = cmake.compiler_cache(cache);
         }
 
         let user = ctx.cmake_user_config("ohos");
-        cmake
+        Ok(cmake
             .user_arguments(user.arguments)
             .user_c_flags(user.c_flags)
             .user_cpp_flags(user.cpp_flags)
-            .user_cmake_files(ctx.cmake_user_files("ohos"))
+            .user_cmake_files(ctx.cmake_user_files("ohos")))
     }
 
     /// Build for a single ABI
@@ -200,7 +200,7 @@ impl OhosBuilder {
             )
         };
 
-        let cmake = self.configure_cmake(ctx, cmake, build_shared, cmake_vars);
+        let cmake = self.configure_cmake(ctx, cmake, build_shared, cmake_vars)?;
 
         let cmake = if let Some(v) = linkages_var {
             cmake.variable("CCGO_DEPENDENCY_LINKAGES", v)

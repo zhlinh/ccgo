@@ -1,7 +1,7 @@
 //! Build cache detection and configuration
 //!
 //! This module provides support for compiler caching tools like ccache and sccache
-//! to speed up C++ compilation by 30-50% through caching of compilation artifacts.
+//! to reuse compatible C/C++ compilation results across builds.
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -46,6 +46,26 @@ pub struct CacheConfig {
 }
 
 impl CacheConfig {
+    /// Explicit selections fail rather than silently falling back to no cache.
+    pub fn resolve(selection: Option<&str>) -> Result<Option<Self>> {
+        let Some(selection) = selection else {
+            return Ok(None);
+        };
+        match selection {
+            "none" | "disabled" | "off" => Ok(Some(Self::disabled())),
+            "auto" => Ok(Some(Self::auto()?)),
+            "ccache" => Self::with_type(CacheType::CCache).map(Some).context(
+                "Requested --cache ccache is unavailable; install it or use --cache auto/none",
+            ),
+            "sccache" => Self::with_type(CacheType::SCache).map(Some).context(
+                "Requested --cache sccache is unavailable; install it or use --cache auto/none",
+            ),
+            other => anyhow::bail!(
+                "Unknown compiler cache '{other}'; expected auto, ccache, sccache, or none"
+            ),
+        }
+    }
+
     /// Detect available cache automatically (prefers sccache over ccache)
     pub fn auto() -> Result<Self> {
         // Try sccache first (faster, more features)
@@ -199,15 +219,16 @@ impl CacheConfig {
 
     /// Get CMake variables for configuring compiler launcher
     pub fn cmake_variables(&self) -> Vec<(String, String)> {
-        if let Some(path) = &self.executable_path {
-            let path_str = path.to_string_lossy().to_string();
-            vec![
-                ("CMAKE_C_COMPILER_LAUNCHER".to_string(), path_str.clone()),
-                ("CMAKE_CXX_COMPILER_LAUNCHER".to_string(), path_str),
-            ]
-        } else {
-            vec![]
-        }
+        let path = self
+            .executable_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Explicitly clear cached launchers when caching is disabled or unavailable.
+        vec![
+            ("CMAKE_C_COMPILER_LAUNCHER".to_string(), path.clone()),
+            ("CMAKE_CXX_COMPILER_LAUNCHER".to_string(), path),
+        ]
     }
 }
 

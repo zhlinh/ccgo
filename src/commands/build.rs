@@ -419,6 +419,10 @@ pub struct BuildCommand {
     #[arg(short, long)]
     pub jobs: Option<usize>,
 
+    /// Maximum concurrent Android ABIs (shares the total --jobs budget)
+    #[arg(long, default_value = "1")]
+    pub abi_jobs: std::num::NonZeroUsize,
+
     /// Generate IDE project files
     #[arg(long)]
     pub ide_project: bool,
@@ -802,6 +806,7 @@ impl BuildCommand {
             use_docker,
             auto_docker: self.auto_docker,
             jobs: self.jobs,
+            abi_jobs: self.abi_jobs.get(),
             ide_project: self.ide_project,
             release: self.release,
             stl: self.stl.as_ref().map(|s| s.as_str().to_string()),
@@ -869,7 +874,7 @@ impl BuildCommand {
             }
             _ => {
                 let docker_project_root = ctx.project_root.clone();
-                let cache_tool = ctx.compiler_cache().map(|c| c.tool_name().to_string());
+                let cache_tool = ctx.compiler_cache().ok().flatten().map(|c| c.tool_name().to_string());
                 let jobs = ctx.jobs();
 
                 let docker_builder = DockerBuilder::new(ctx)?;
@@ -910,7 +915,7 @@ impl BuildCommand {
             );
         }
 
-        let cache_tool = ctx.compiler_cache().map(|c| c.tool_name().to_string());
+        let cache_tool = ctx.compiler_cache()?.map(|c| c.tool_name().to_string());
         let jobs = ctx.jobs();
 
         let results = match self.target {
@@ -1148,7 +1153,12 @@ impl BuildCommand {
         );
         let ctx = BuildContext::new(member_path.clone(), config, options);
 
-        let cache_tool = ctx.compiler_cache().map(|c| c.tool_name().to_string());
+        let cache = if ctx.options.use_docker {
+            ctx.compiler_cache().ok().flatten()
+        } else {
+            ctx.compiler_cache()?
+        };
+        let cache_tool = cache.map(|c| c.tool_name().to_string());
         let jobs = ctx.jobs();
 
         let results = self.execute_member_build(ctx)?;

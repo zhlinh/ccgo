@@ -81,7 +81,7 @@ impl TestsBuilder {
         }
 
         // Add compiler cache if available
-        if let Some(cache) = ctx.compiler_cache() {
+        if let Some(cache) = ctx.compiler_cache()? {
             for (name, value) in cache.cmake_variables() {
                 flags.push(format!("-D{}={}", name, value));
             }

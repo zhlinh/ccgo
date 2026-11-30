@@ -66,13 +66,42 @@ impl BenchesBuilder {
         }
 
         // Add compiler cache if available
-        if let Some(cache) = ctx.compiler_cache() {
+        if let Some(cache) = ctx.compiler_cache()? {
             for (name, value) in cache.cmake_variables() {
                 flags.push(format!("-D{}={}", name, value));
             }
         }
 
         Ok(flags)
+    }
+
+    fn benchmark_build_command(&self, ctx: &BuildContext) -> Command {
+        let mut build_cmd = Command::new("cmake");
+        build_cmd
+            .arg("--build")
+            .arg(".")
+            .arg("--target")
+            .arg("install")
+            .current_dir(self.build_dir(ctx));
+
+        // Add config for multi-config generators (Windows)
+        if cfg!(target_os = "windows") {
+            let build_type = if ctx.options.release {
+                "Release"
+            } else {
+                "Debug"
+            };
+            build_cmd.arg("--config").arg(build_type);
+        }
+
+        // Add parallel jobs
+        if let Some(jobs) = ctx.options.jobs {
+            build_cmd.arg("--parallel").arg(jobs.to_string());
+        } else {
+            build_cmd.arg("--parallel").arg("8");
+        }
+
+        build_cmd
     }
 
     /// Configure and build benchmarks using CMake
@@ -122,31 +151,7 @@ impl BenchesBuilder {
             bail!("CMake configure failed");
         }
 
-        // Build
-        let mut build_cmd = Command::new("cmake");
-        build_cmd
-            .arg("--build")
-            .arg(".")
-            .arg("--target")
-            .arg("install")
-            .current_dir(&build_dir);
-
-        // Add config for multi-config generators (Windows)
-        if cfg!(target_os = "windows") {
-            let build_type = if ctx.options.release {
-                "Release"
-            } else {
-                "Debug"
-            };
-            build_cmd.arg("--config").arg(build_type);
-        }
-
-        // Add parallel jobs
-        if let Some(jobs) = ctx.options.jobs {
-            build_cmd.arg("--parallel").arg(jobs.to_string());
-        } else {
-            build_cmd.arg("--parallel").arg("8");
-        }
+        let mut build_cmd = self.benchmark_build_command(ctx);
 
         if ctx.options.verbose {
             eprintln!("CMake build: {:?}", build_cmd);

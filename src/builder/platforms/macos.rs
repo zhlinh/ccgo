@@ -21,7 +21,7 @@ use crate::builder::{BuildContext, BuildResult, PlatformBuilder};
 use crate::commands::build::LinkType;
 
 /// macOS platform builder
-fn apply_feature_options(ctx: &BuildContext, mut cmake: CMakeConfig) -> CMakeConfig {
+fn apply_feature_options(ctx: &BuildContext, mut cmake: CMakeConfig) -> Result<CMakeConfig> {
     if let Ok(feature_defines) = ctx.cmake_feature_defines() {
         if !feature_defines.is_empty() {
             cmake = cmake.feature_definitions(&feature_defines);
@@ -33,10 +33,10 @@ fn apply_feature_options(ctx: &BuildContext, mut cmake: CMakeConfig) -> CMakeCon
             }
         }
     }
-    if let Some(cache) = ctx.compiler_cache() {
+    if let Some(cache) = ctx.compiler_cache()? {
         cmake = cmake.compiler_cache(cache);
     }
-    cmake
+    Ok(cmake)
 }
 
 pub struct MacosBuilder {
@@ -178,7 +178,7 @@ impl MacosBuilder {
         if let Some(deps_map) = ctx.deps_map() {
             cmake = cmake.variable("CCGO_CONFIG_DEPS_MAP", deps_map);
         }
-        cmake = apply_feature_options(ctx, cmake);
+        cmake = apply_feature_options(ctx, cmake)?;
 
         let linkages = ctx.resolved_dep_linkages(
             self.platform_name(),
