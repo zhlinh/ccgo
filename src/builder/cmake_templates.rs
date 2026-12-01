@@ -37,8 +37,8 @@ const TEMPLATE_EXTERNAL_DOWNLOAD: &str =
 const TEMPLATE_SRC_SUBDIR_CMAKELISTS: &str =
     include_str!("../../cmake/template/Src.SubDir.CMakeLists.txt.in");
 
-// Precise edits keep cached user customizations while updating the old test link path.
-const REGISTRY_TEST_LINK_EDITS: &[(&str, &[(&str, &str)])] = &[
+// Precise edits update built-in behavior without replacing cached user customizations.
+const TEMPLATE_COMPATIBILITY_EDITS: &[(&str, &[(&str, &str)])] = &[
     ("template/Root.CMakeLists.txt.in", &[
         ("            ${GOOGLETEST_NAME}\n            ${TARGET_SRC_LINKS}",
          "            ${GOOGLETEST_NAME}\n            PRIVATE\n            ${TARGET_SRC_LINKS}"),
@@ -53,10 +53,25 @@ const REGISTRY_TEST_LINK_EDITS: &[(&str, &[(&str, &str)])] = &[
         ("    message(STATUS \"CCGO Dependencies: Linked ${DEP_NAME} to ${TARGET_NAME}\")",
          "    # Tests run from the install directory, where CMake strips the build RPATH.\n    if(UNIX)\n        foreach(_library IN LISTS CCGO_DEPENDENCY_${DEP_NAME_UPPER}_LIBRARIES)\n            if(_library MATCHES \"\\\\.(so(\\\\.[0-9.]+)?|dylib|framework|xcframework)$\")\n                get_filename_component(_runtime_dir \"${_library}\" DIRECTORY)\n                set_property(TARGET ${TARGET_NAME} APPEND PROPERTY BUILD_RPATH \"${_runtime_dir}\")\n                set_property(TARGET ${TARGET_NAME} APPEND PROPERTY INSTALL_RPATH \"${_runtime_dir}\")\n            endif()\n        endforeach()\n    endif()\n\n    message(STATUS \"CCGO Dependencies: Linked ${DEP_NAME} to ${TARGET_NAME}\")"),
     ]),
+    ("CMakeFunctions.cmake", &[
+        ("function(add_subdirectories_recursively out_dir_list root_dir)",
+         "# Shared by recursive collection and top-level module discovery.\nfunction(ccgo_source_directory_enabled output directory_name)\n    set(enabled FALSE)\n    if((${directory_name} STREQUAL \"android\") OR(${directory_name} STREQUAL \"jni\"))\n        if(ANDROID)\n            set(enabled TRUE)\n        endif()\n    elseif((${directory_name} STREQUAL \"ohos\") OR(${directory_name} STREQUAL \"napi\"))\n        if(OHOS)\n            set(enabled TRUE)\n        endif()\n    elseif((${directory_name} STREQUAL \"ios\"))\n        if(APPLE AND IOS)\n            set(enabled TRUE)\n        endif()\n    elseif((${directory_name} STREQUAL \"macos\") OR(${directory_name} STREQUAL \"osx\"))\n        if(APPLE AND(NOT IOS))\n            set(enabled TRUE)\n        endif()\n    elseif((${directory_name} STREQUAL \"oni\") OR(${directory_name} STREQUAL \"apple\"))\n        # oni is macOS and iOS\n        if(APPLE)\n            set(enabled TRUE)\n        endif()\n    elseif((${directory_name} STREQUAL \"windows\") OR(${directory_name} STREQUAL \"win\"))\n        if(WIN32 OR MSVC OR MINGW OR CCGO_MSVC_COMPATIBLE OR CMAKE_SYSTEM_NAME STREQUAL \"Windows\")\n            set(enabled TRUE)\n        endif()\n    elseif(directory_name STREQUAL \"mingw\")\n        if(MINGW)\n            set(enabled TRUE)\n        endif()\n    elseif(directory_name STREQUAL \"msvc\")\n        if((MSVC OR CCGO_MSVC_COMPATIBLE) AND NOT MINGW)\n            set(enabled TRUE)\n        endif()\n    elseif((${directory_name} STREQUAL \"linux\"))\n        # linux\n        if(UNIX AND(NOT APPLE) AND(NOT ANDROID))\n            set(enabled TRUE)\n        endif()\n    else()\n        set(enabled TRUE)\n    endif()\n    set(${output} \"${enabled}\" PARENT_SCOPE)\nendfunction()\n\nfunction(add_subdirectories_recursively out_dir_list root_dir)"),
+        ("                if((${base_subdirectory} STREQUAL \"android\") OR(${base_subdirectory} STREQUAL \"jni\"))\n                    if(ANDROID)\n                        set(temp_subdirectory_valid TRUE)\n                    endif()\n                elseif((${base_subdirectory} STREQUAL \"ohos\") OR(${base_subdirectory} STREQUAL \"napi\"))\n                    if(OHOS)\n                        set(temp_subdirectory_valid TRUE)\n                    endif()\n                elseif((${base_subdirectory} STREQUAL \"ios\"))\n                    if(APPLE AND IOS)\n                        set(temp_subdirectory_valid TRUE)\n                    endif()\n                elseif((${base_subdirectory} STREQUAL \"macos\") OR(${base_subdirectory} STREQUAL \"osx\"))\n                    if(APPLE AND(NOT IOS))\n                        set(temp_subdirectory_valid TRUE)\n                    endif()\n                elseif((${base_subdirectory} STREQUAL \"oni\") OR(${base_subdirectory} STREQUAL \"apple\"))\n                    # oni is macOS and iOS\n                    if(APPLE)\n                        set(temp_subdirectory_valid TRUE)\n                    endif()\n                elseif((${base_subdirectory} STREQUAL \"windows\") OR(${base_subdirectory} STREQUAL \"win\"))\n                    if(MSVC)\n                        set(temp_subdirectory_valid TRUE)\n                    endif()\n                elseif((${base_subdirectory} STREQUAL \"linux\"))\n                    # linux\n                    if(UNIX AND(NOT APPLE) AND(NOT ANDROID))\n                        set(temp_subdirectory_valid TRUE)\n                    endif()\n                else()\n                    set(temp_subdirectory_valid TRUE)\n                endif()\n",
+         "                ccgo_source_directory_enabled(temp_subdirectory_valid \"${base_subdirectory}\")\n"),
+        ("list(APPEND dir_stack ${cur_dir}/${subdirectory})",
+         "list(APPEND dir_stack ${root_dir}/${subdirectory})"),
+        ("function(add_sub_layer_sources_recursively output_src_files input_source_dir)\n",
+         "function(add_sub_layer_sources_recursively output_src_files input_source_dir)\n    get_filename_component(_root_name \"${input_source_dir}\" NAME)\n    ccgo_source_directory_enabled(_root_enabled \"${_root_name}\")\n    if(NOT _root_enabled)\n        set(${output_src_files} \"\" PARENT_SCOPE)\n        return()\n    endif()\n"),
+        ("            file(GLOB_RECURSE TARGET_FILES\n                \"${TEMP_CHILD_PATH}/*.cc\"\n                \"${TEMP_CHILD_PATH}/*.c\"\n                \"${TEMP_CHILD_PATH}/*.cpp\"\n                \"${TEMP_CHILD_PATH}/*.mm\"\n                \"${TEMP_CHILD_PATH}/*.m\"\n            )\n\n            if(TARGET_FILES)\n                list(APPEND DIR_LIST ${child})\n            endif()",
+         "            file(GLOB_RECURSE TARGET_FILES RELATIVE \"${dir_path}\"\n                \"${TEMP_CHILD_PATH}/*.cc\"\n                \"${TEMP_CHILD_PATH}/*.c\"\n                \"${TEMP_CHILD_PATH}/*.cpp\"\n                \"${TEMP_CHILD_PATH}/*.mm\"\n                \"${TEMP_CHILD_PATH}/*.m\"\n            )\n            foreach(_source IN LISTS TARGET_FILES)\n                string(REPLACE \"/\" \";\" _parts \"${_source}\")\n                set(_source_enabled TRUE)\n                foreach(_part IN LISTS _parts)\n                    ccgo_source_directory_enabled(_part_enabled \"${_part}\")\n                    if(NOT _part_enabled)\n                        set(_source_enabled FALSE)\n                        break()\n                    endif()\n                endforeach()\n                if(_source_enabled)\n                    list(APPEND DIR_LIST ${child})\n                    break()\n                endif()\n            endforeach()"),
+        ("# - windows, win: Only included when building for Windows (MSVC)",
+         "# - windows, win: Shared Windows sources (MSVC, MSVC-compatible Clang, MinGW)\n# - mingw: Only included with MINGW\n# - msvc: Only included with MSVC/MSVC-compatible Clang, excluding MinGW"),
+    ]),
+
 ];
 
-fn migrate_registry_test_links(cmake_dir: &Path) -> Result<()> {
-    for (name, edits) in REGISTRY_TEST_LINK_EDITS {
+fn migrate_cached_templates(cmake_dir: &Path) -> Result<()> {
+    for (name, edits) in TEMPLATE_COMPATIBILITY_EDITS {
         let path = cmake_dir.join(name);
         if !path.is_file() {
             continue;
@@ -92,7 +107,7 @@ pub fn get_cmake_dir() -> Result<PathBuf> {
     let cmake_dir = home.join(".ccgo/cmake");
 
     migrate_configuration_types(&cmake_dir)?;
-    migrate_registry_test_links(&cmake_dir)?;
+    migrate_cached_templates(&cmake_dir)?;
 
     // Check if templates are already extracted and up-to-date
     if cmake_dir.exists() && is_templates_current(&cmake_dir) {
@@ -254,7 +269,7 @@ mod tests {
         for crlf in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             write_templates(dir.path()).unwrap();
-            for (name, edits) in REGISTRY_TEST_LINK_EDITS {
+            for (name, edits) in TEMPLATE_COMPATIBILITY_EDITS {
                 let path = dir.path().join(name);
                 let current = fs::read_to_string(&path).unwrap();
                 let mut legacy = current.clone();
@@ -271,9 +286,9 @@ mod tests {
                 if crlf {
                     expected = expected.replace("\n", "\r\n");
                 }
-                migrate_registry_test_links(dir.path()).unwrap();
+                migrate_cached_templates(dir.path()).unwrap();
                 assert_eq!(fs::read_to_string(&path).unwrap(), expected);
-                migrate_registry_test_links(dir.path()).unwrap();
+                migrate_cached_templates(dir.path()).unwrap();
                 assert_eq!(fs::read_to_string(&path).unwrap(), expected);
             }
         }

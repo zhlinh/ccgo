@@ -64,6 +64,29 @@ my-project/
     └── linux/
 ```
 
+## Windows 平台与编译器专用源码目录
+
+源码收集会根据目标平台和工具链筛选目录，适用于 `src/*/` 内的目录、顶层源码模块及更深层目录：
+
+| 目录名 | MSVC / MSVC 兼容 ABI（clang-cl、xwin） | MinGW | 非 Windows |
+| --- | --- | --- | --- |
+| `windows/`、`win/` | 收录 | 收录 | 排除 |
+| `msvc/` | 收录 | 排除 | 排除 |
+| `mingw/` | 排除 | 收录 | 排除 |
+
+例如，`src/net/windows/` 放两种 Windows 工具链共用的实现，`src/net/msvc/` 放 MSVC 专用实现，`src/net/mingw/` 放 MinGW 专用实现。`windows/msvc/` 和 `windows/mingw/` 这样的嵌套布局也支持。模块只有被排除的源码时不会生成或链接空模块。
+
+已有项目应把纯 MSVC 实现从 `windows/` 移到 `msvc/`，包括依赖 MSVC 专用语法、内联汇编或 CRT 接口的文件。目录筛选不会自动将这些实现转换为 MinGW 代码；MinGW 所需实现应放在 `mingw/`，或把可移植的 Windows 实现保留在 `windows/`。
+
+所需 Windows 系统库仍按项目功能声明，例如 Winsock 和 IP Helper：
+
+```toml
+[platforms.windows.build.cmake]
+link_libraries = ["ws2_32", "iphlpapi"]
+```
+
+也可以在项目 CMake 中使用 `target_link_libraries`。ccgo 会迁移已有默认 CMake 缓存中的源码筛选逻辑，保留其他本地修改，无需手动清理 `~/.ccgo/cmake`。
+
 ## 根 CMakeLists.txt
 
 ### 基本结构

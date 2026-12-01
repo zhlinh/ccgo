@@ -64,6 +64,29 @@ my-project/
     └── linux/
 ```
 
+## Windows And Compiler-Specific Source Directories
+
+Source collection filters directories by target platform and toolchain, including directories beneath `src/*/`, top-level source modules, and deeper subdirectories:
+
+| Directory | MSVC / MSVC-compatible ABI (clang-cl, xwin) | MinGW | Non-Windows |
+| --- | --- | --- | --- |
+| `windows/`, `win/` | Include | Include | Exclude |
+| `msvc/` | Include | Exclude | Exclude |
+| `mingw/` | Exclude | Include | Exclude |
+
+For example, place portable Windows implementations in `src/net/windows/`, MSVC-specific implementations in `src/net/msvc/`, and MinGW-specific implementations in `src/net/mingw/`. Nested layouts such as `windows/msvc/` and `windows/mingw/` also work. Modules containing only excluded sources are not generated or linked as empty modules.
+
+Move existing MSVC-only implementations out of `windows/` and into `msvc/`, including code relying on compiler-specific syntax, inline assembly, or CRT interfaces. Directory filtering does not translate implementations into MinGW-compatible code; put MinGW implementations in `mingw/`, or retain portable Windows implementations in `windows/`.
+
+Declare Windows system libraries according to the project's features, for example Winsock and IP Helper:
+
+```toml
+[platforms.windows.build.cmake]
+link_libraries = ["ws2_32", "iphlpapi"]
+```
+
+Project CMake can also use `target_link_libraries`. Existing default CMake caches receive precise source-filter migrations that preserve other local edits, without manually clearing `~/.ccgo/cmake`.
+
 ## Root CMakeLists.txt
 
 ### Basic Structure
