@@ -290,12 +290,17 @@ if(GOOGLETEST_SUPPORT)
     # Link test executable with project modules, GoogleTest, and system libraries
     target_link_libraries(
             ${GOOGLETEST_NAME}
+            PRIVATE
             ${TARGET_SRC_LINKS}     # Project modules (tests, src subdirs, third_party)
             gtest_main              # GoogleTest main() function
             ${ZLIB_LIBRARY}         # Compression library
             ${MINIZIP_LIBRARY}      # ZIP archive support
             ${OTHER_FRAMEWORKS}     # Platform-specific frameworks (macOS/iOS)
     )
+    # Use the discovered dependencies, including binary SDKs in .ccgo/deps/.
+    foreach(CCGO_TEST_DEPENDENCY IN LISTS CCGO_DEPENDENCY_NAMES)
+        ccgo_link_dependency(${GOOGLETEST_NAME} "${CCGO_TEST_DEPENDENCY}")
+    endforeach()
     set_property(TARGET ${GOOGLETEST_NAME} PROPERTY LINKER_LANGUAGE "CXX")
 
     set_target_properties(${GOOGLETEST_NAME} PROPERTIES OUTPUT_NAME ${GOOGLETEST_NAME})

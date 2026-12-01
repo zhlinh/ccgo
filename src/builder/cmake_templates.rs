@@ -37,6 +37,47 @@ const TEMPLATE_EXTERNAL_DOWNLOAD: &str =
 const TEMPLATE_SRC_SUBDIR_CMAKELISTS: &str =
     include_str!("../../cmake/template/Src.SubDir.CMakeLists.txt.in");
 
+// Precise edits keep cached user customizations while updating the old test link path.
+const REGISTRY_TEST_LINK_EDITS: &[(&str, &[(&str, &str)])] = &[
+    ("template/Root.CMakeLists.txt.in", &[
+        ("            ${GOOGLETEST_NAME}\n            ${TARGET_SRC_LINKS}",
+         "            ${GOOGLETEST_NAME}\n            PRIVATE\n            ${TARGET_SRC_LINKS}"),
+        ("    set_property(TARGET ${GOOGLETEST_NAME} PROPERTY LINKER_LANGUAGE \"CXX\")",
+         "    # Use the discovered dependencies, including binary SDKs in .ccgo/deps/.\n    foreach(CCGO_TEST_DEPENDENCY IN LISTS CCGO_DEPENDENCY_NAMES)\n        ccgo_link_dependency(${GOOGLETEST_NAME} \"${CCGO_TEST_DEPENDENCY}\")\n    endforeach()\n    set_property(TARGET ${GOOGLETEST_NAME} PROPERTY LINKER_LANGUAGE \"CXX\")"),
+    ]),
+    ("FindCCGODependencies.cmake", &[
+        ("    # Parse CCGO_DEPENDENCY_LINKAGES (passed by ccgo build) into per-dep variables.",
+         "    set(CCGO_DEPENDENCY_NAMES \"${FOUND_DEP_NAMES}\" PARENT_SCOPE)\n\n    # Parse CCGO_DEPENDENCY_LINKAGES (passed by ccgo build) into per-dep variables."),
+        ("                    endif()\n\n                    # Export both static and shared libraries",
+         "                    elseif(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES)\n                        set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_LIBRARIES ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES} PARENT_SCOPE)\n                        message(STATUS \"  - Libraries (shared fallback): ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES}\")\n                    endif()\n\n                    # Export both static and shared libraries"),
+        ("    message(STATUS \"CCGO Dependencies: Linked ${DEP_NAME} to ${TARGET_NAME}\")",
+         "    # Tests run from the install directory, where CMake strips the build RPATH.\n    if(UNIX)\n        foreach(_library IN LISTS CCGO_DEPENDENCY_${DEP_NAME_UPPER}_LIBRARIES)\n            if(_library MATCHES \"\\\\.(so(\\\\.[0-9.]+)?|dylib|framework|xcframework)$\")\n                get_filename_component(_runtime_dir \"${_library}\" DIRECTORY)\n                set_property(TARGET ${TARGET_NAME} APPEND PROPERTY BUILD_RPATH \"${_runtime_dir}\")\n                set_property(TARGET ${TARGET_NAME} APPEND PROPERTY INSTALL_RPATH \"${_runtime_dir}\")\n            endif()\n        endforeach()\n    endif()\n\n    message(STATUS \"CCGO Dependencies: Linked ${DEP_NAME} to ${TARGET_NAME}\")"),
+    ]),
+];
+
+fn migrate_registry_test_links(cmake_dir: &Path) -> Result<()> {
+    for (name, edits) in REGISTRY_TEST_LINK_EDITS {
+        let path = cmake_dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let original = fs::read_to_string(&path)?;
+        let mut content = original.replace("\r\n", "\n");
+        for (old, new) in *edits {
+            if !content.contains(new) {
+                content = content.replace(old, new);
+            }
+        }
+        if original.contains("\r\n") {
+            content = content.replace("\n", "\r\n");
+        }
+        if content != original {
+            fs::write(&path, content)?;
+        }
+    }
+    Ok(())
+}
+
 /// Get or create the CMake templates directory
 ///
 /// Templates are written to: ~/.ccgo/cmake/ for persistent caching
@@ -51,6 +92,7 @@ pub fn get_cmake_dir() -> Result<PathBuf> {
     let cmake_dir = home.join(".ccgo/cmake");
 
     migrate_configuration_types(&cmake_dir)?;
+    migrate_registry_test_links(&cmake_dir)?;
 
     // Check if templates are already extracted and up-to-date
     if cmake_dir.exists() && is_templates_current(&cmake_dir) {
@@ -206,6 +248,36 @@ pub fn clean_cmake_dir() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_registry_test_links_are_migrated_idempotently() {
+        for crlf in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_templates(dir.path()).unwrap();
+            for (name, edits) in REGISTRY_TEST_LINK_EDITS {
+                let path = dir.path().join(name);
+                let current = fs::read_to_string(&path).unwrap();
+                let mut legacy = current.clone();
+                for (old, new) in *edits {
+                    assert!(legacy.contains(new), "migration does not match {name}");
+                    legacy = legacy.replace(new, old);
+                }
+                legacy.push_str("\n# local customization\n");
+                if crlf {
+                    legacy = legacy.replace("\n", "\r\n");
+                }
+                fs::write(&path, legacy).unwrap();
+                let mut expected = current + "\n# local customization\n";
+                if crlf {
+                    expected = expected.replace("\n", "\r\n");
+                }
+                migrate_registry_test_links(dir.path()).unwrap();
+                assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+                migrate_registry_test_links(dir.path()).unwrap();
+                assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+            }
+        }
+    }
 
     #[test]
     fn fresh_templates_support_windows_release_configuration() {

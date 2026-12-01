@@ -329,6 +329,8 @@ ccgo test [OPTIONS]
 
 Before building tests, ccgo checks dependencies declared in `CCGO.toml` and uses the same automatic fetch as `ccgo build` for missing dependencies. Fetch failures stop execution before CMake configure. This also applies to `--build-only` and `--ide-project`; installed dependencies do not trigger another fetch through this check. Use `--no-fetch` in offline or pre-provisioned CI environments. This handles declared project dependencies; fetching GoogleTest itself remains the responsibility of the project's CMake configuration.
 
+Generated GoogleTest targets reuse dependency discovery to link prebuilt SDKs from `vendor/`, `.ccgo/deps/`, and `third_party/`, rather than relying only on the legacy `third_party/` binary scan. The default preference is static, with shared fallback when static libraries are absent. On Unix, runtime search paths are retained so tests installed under `out/` can load shared dependencies. Existing built-in templates in `~/.ccgo/cmake` receive precise migrations of this link logic, preserving other local edits without a manual cache reset.
+
 The default macOS test deployment target now matches native macOS builds (`10.15`), replacing the hard-coded `10.9`. Override it explicitly when needed:
 
 ```toml

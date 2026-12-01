@@ -329,6 +329,8 @@ ccgo test [OPTIONS]
 
 默认在构建测试前检查 `CCGO.toml` 声明的依赖，并对缺失依赖执行与 `ccgo build` 相同的自动 fetch；获取失败时在 CMake configure 之前终止。`--build-only` 和 `--ide-project` 同样会自动获取依赖；已安装的依赖不会因这项检查重复获取。使用 `--no-fetch` 可在离线或已准备好依赖的 CI 环境中跳过该步骤。此流程负责项目声明的依赖，GoogleTest 本身的获取仍由项目 CMake 配置决定。
 
+生成的 GoogleTest target 会复用依赖发现结果，链接 `vendor/`、`.ccgo/deps/` 和 `third_party/` 中找到的预编译 SDK，不再只依赖旧的 `third_party/` 二进制扫描。默认优先使用静态库，缺少静态库时回退到动态库；Unix 上会保留动态依赖的运行时搜索目录，使安装到 `out/` 的测试程序也能运行。旧的 `~/.ccgo/cmake` 内置模板缓存会精确迁移相关链接逻辑，保留其他本地修改，无需手动清空缓存。
+
 macOS 测试默认 deployment target 与 native macOS 构建一致（`10.15`），不再写死为 `10.9`。需要其他版本时可显式设置：
 
 ```toml

@@ -8,6 +8,7 @@
 #
 # This module sets:
 #   CCGO_DEPENDENCIES_FOUND    - TRUE if any dependencies found
+#   CCGO_DEPENDENCY_NAMES      - Discovered names, respecting directory priority
 #   CCGO_DEPENDENCY_<NAME>_FOUND - TRUE if specific dependency found
 #   CCGO_DEPENDENCY_<NAME>_INCLUDE_DIRS - Include directories
 #   CCGO_DEPENDENCY_<NAME>_LIBRARIES - Libraries to link
@@ -287,6 +288,9 @@ function(find_ccgo_dependencies)
                         set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_LIBRARIES ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_STATIC_LIBRARIES} PARENT_SCOPE)
                         message(STATUS "  - Include: ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_INCLUDE_DIRS}")
                         message(STATUS "  - Libraries (static): ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_STATIC_LIBRARIES}")
+                    elseif(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES)
+                        set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_LIBRARIES ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES} PARENT_SCOPE)
+                        message(STATUS "  - Libraries (shared fallback): ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES}")
                     endif()
 
                     # Export both static and shared libraries
@@ -306,6 +310,8 @@ function(find_ccgo_dependencies)
         set(CCGO_DEPENDENCIES_FOUND FALSE PARENT_SCOPE)
         message(STATUS "CCGO Dependencies: No dependencies found for current platform")
     endif()
+
+    set(CCGO_DEPENDENCY_NAMES "${FOUND_DEP_NAMES}" PARENT_SCOPE)
 
     # Parse CCGO_DEPENDENCY_LINKAGES (passed by ccgo build) into per-dep variables.
     # Format: "name1=value1;name2=value2"
@@ -341,6 +347,17 @@ function(ccgo_link_dependency TARGET_NAME DEP_NAME)
         target_link_libraries(${TARGET_NAME} PRIVATE
             ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_LIBRARIES}
         )
+    endif()
+
+    # Tests run from the install directory, where CMake strips the build RPATH.
+    if(UNIX)
+        foreach(_library IN LISTS CCGO_DEPENDENCY_${DEP_NAME_UPPER}_LIBRARIES)
+            if(_library MATCHES "\\.(so(\\.[0-9.]+)?|dylib|framework|xcframework)$")
+                get_filename_component(_runtime_dir "${_library}" DIRECTORY)
+                set_property(TARGET ${TARGET_NAME} APPEND PROPERTY BUILD_RPATH "${_runtime_dir}")
+                set_property(TARGET ${TARGET_NAME} APPEND PROPERTY INSTALL_RPATH "${_runtime_dir}")
+            endif()
+        endforeach()
     endif()
 
     message(STATUS "CCGO Dependencies: Linked ${DEP_NAME} to ${TARGET_NAME}")
