@@ -448,6 +448,22 @@ ccgo install --offline
 
 ---
 
+## 并发 fetch 与 Windows CI
+
+不同项目可以共享 `CCGO_HOME`，同一项目的依赖安装、`CCGO.lock` 更新和 pending 标记由项目级进程锁保护。pending 标记位于 `<项目>/.ccgo/pending-installs/`；若缓存包被当作源码项目构建或 fetch，路径也可能落在 `CCGO_HOME/packages/<包>/<版本>/.ccgo/pending-installs/`。
+
+pending 标记采用排他创建：已有标记保持不变，避免 Windows 上为替换同一个文件而触发共享冲突。进程退出留下的空标记也会保留“需要重新验证”的状态，直到安装和锁文件保存完成后再清除。此机制不替代项目锁，也不代表可以并发覆盖同一个包目录。
+
+需要最大限度隔离 CI job 时，为每个 job 使用独立工作区和 `CCGO_HOME`，例如在同一 PowerShell 步骤中：
+
+```powershell
+$env:CCGO_HOME = Join-Path $env:TEMP ("ccgo-" + [guid]::NewGuid().ToString("N"))
+ccgo fetch
+ccgo build windows --no-fetch
+```
+
+如果依赖仅存在于本机 `ccgo install` 的 packages 缓存，隔离缓存需要先恢复这些包或改用 registry/git 等依赖来源。也可在单个准备阶段完成 fetch，再对准备好的独立工作区执行 `build --no-fetch` / `test --no-fetch`。避免在活跃 job 期间强制重装或手动清理其正在使用的包目录；不要通过删除 pending 标记来掩盖安装失败。排查 Windows 失败时保留 ccgo 版本、完整路径和系统错误码，区分锁竞争、访问权限和外部进程的文件占用。
+
 ## update
 
 将依赖更新到最新兼容版本。

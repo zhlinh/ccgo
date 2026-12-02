@@ -448,6 +448,22 @@ ccgo install --offline
 
 ---
 
+## Concurrent Fetch And Windows CI
+
+Different projects can share `CCGO_HOME`. A project-level process lock protects dependency installation, `CCGO.lock` updates, and pending markers within one project. Markers live under `<project>/.ccgo/pending-installs/`. When a cached package itself is used as a source project, the location can be `CCGO_HOME/packages/<name>/<version>/.ccgo/pending-installs/`.
+
+Markers use exclusive creation: an existing marker is left untouched, avoiding Windows sharing conflicts caused by replacing the same file. An empty marker left by process termination still signals that validation is required, until installation and lockfile persistence finish. This does not replace project locking or permit concurrent overwrites of a package directory.
+
+For stronger CI isolation, give each job a separate workspace and `CCGO_HOME`, for example within one PowerShell step:
+
+```powershell
+$env:CCGO_HOME = Join-Path $env:TEMP ("ccgo-" + [guid]::NewGuid().ToString("N"))
+ccgo fetch
+ccgo build windows --no-fetch
+```
+
+If dependencies exist only in the local packages cache populated by `ccgo install`, restore those packages into the isolated cache first, or use registry/git sources. Alternatively, fetch in a preparation stage and use `build --no-fetch` / `test --no-fetch` in prepared independent workspaces. Avoid forced reinstalls or manual cleanup of package directories used by active jobs; do not delete pending markers to hide failed installations. For Windows failures, retain the ccgo version, complete path, and OS error code to distinguish locking, permissions, and external file handles.
+
 ## update
 
 Update dependencies to latest compatible versions.
