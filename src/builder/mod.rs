@@ -33,8 +33,10 @@ pub mod elf;
 pub mod incremental;
 pub mod linkage;
 pub mod materialize;
+pub mod machine;
 pub mod platforms;
 pub mod toolchains;
+pub mod timing;
 pub mod verinfo;
 pub mod profile;
 pub mod sanitizer;
@@ -169,6 +171,8 @@ impl Default for BuildOptions {
 /// Build context containing project configuration and build options
 #[derive(Debug)]
 pub struct BuildContext {
+    /// Measurements shared by parallel build workers.
+    pub timings: timing::BuildTimings,
     /// Project root directory (where CCGO.toml is located)
     pub project_root: PathBuf,
     /// Loaded project configuration
@@ -352,6 +356,7 @@ impl BuildContext {
             git_version,
             resolved_profile,
             profile_name_override,
+            timings: Default::default(),
         }
     }
 
@@ -409,9 +414,9 @@ impl BuildContext {
         self.version()
     }
 
-    /// Get the number of parallel jobs (default to CPU count)
+    /// Bound total compile jobs by the CPUs available to this process.
     pub fn jobs(&self) -> usize {
-        self.options.jobs.unwrap_or_else(num_cpus)
+        bounded_jobs(self.options.jobs, num_cpus())
     }
 
     /// Get the CCGO_CONFIG_DEPS_MAP string for CMake
@@ -566,7 +571,7 @@ impl BuildContext {
             self.options.release,
             platform,
             self.output_dir.clone(),
-        )?;
+        )?.with_performance(self.timings.clone());
         if stl.ends_with("_static") {
             archive = archive.with_variant("stdembed");
         }
@@ -1177,7 +1182,11 @@ impl BuildContext {
 fn num_cpus() -> usize {
     std::thread::available_parallelism()
         .map(|p| p.get())
-        .unwrap_or(4)
+        .unwrap_or(1)
+}
+
+fn bounded_jobs(requested: Option<usize>, available: usize) -> usize {
+    requested.unwrap_or(available).max(1).min(available.max(1))
 }
 
 /// Build information stored in build_info.json
@@ -1188,6 +1197,8 @@ fn num_cpus() -> usize {
 /// - `build_host` - Build host OS (Darwin, Linux, Windows)
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BuildInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<timing::PerformanceReport>,
     /// Project name (lowercase) - renamed from 'name' to match Python ccgo
     pub project: String,
     /// Platform name (linux, windows, macos, ios, android, ohos, etc.)
@@ -1223,6 +1234,8 @@ pub struct BuildInfo {
 /// - environment: os, os_version, python_version, ccgo_version
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BuildInfoFull {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<timing::PerformanceReport>,
     pub build_metadata: BuildMetadata,
     pub project: ProjectInfo,
     pub git: GitInfo,
@@ -1349,6 +1362,20 @@ mod tests {
             git_version: None,
             resolved_profile: None,
             profile_name_override: None,
+            timings: Default::default(),
+        }
+    }
+
+    #[test]
+    fn compile_jobs_respect_process_cpu_budget() {
+        for (requested, available, expected) in [
+            (None, 8, 8),
+            (Some(12), 4, 4),
+            (Some(2), 8, 2),
+            (Some(0), 8, 1),
+            (None, 0, 1),
+        ] {
+            assert_eq!(bounded_jobs(requested, available), expected);
         }
     }
 

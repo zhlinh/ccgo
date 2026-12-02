@@ -31,6 +31,8 @@ impl std::fmt::Display for BuildType {
 /// CMake configuration builder
 #[derive(Debug, Default)]
 pub struct CMakeConfig {
+    timings: super::timing::BuildTimings,
+    timing_label: String,
     /// Source directory (where CMakeLists.txt is located)
     source_dir: PathBuf,
     /// Build directory
@@ -115,6 +117,18 @@ impl LinkSettings {
 impl CMakeConfig {
     /// Adapt an upstream library without adding files to its source tree.
     pub fn for_project(ctx: &super::BuildContext, build_dir: PathBuf) -> Self {
+        let label = build_dir
+            .strip_prefix(&ctx.ccgo_build_root)
+            .unwrap_or(&build_dir)
+            .display()
+            .to_string();
+        let mut cmake = Self::for_project_inner(ctx, build_dir);
+        cmake.timings = ctx.timings.clone();
+        cmake.timing_label = label;
+        cmake
+    }
+
+    fn for_project_inner(ctx: &super::BuildContext, build_dir: PathBuf) -> Self {
         let platform = ctx.options.target.to_string().to_lowercase();
         let config = ctx.cmake_user_config(&platform);
         let link_settings = LinkSettings {
@@ -548,6 +562,7 @@ impl CMakeConfig {
 
     /// Run CMake configure step
     pub fn configure(&self) -> Result<()> {
+        let _timing = self.timings.stage(format!("{} / configure", self.timing_label));
         let cmake = Self::find_cmake()?;
 
         self.prepare_upstream_adapter()?;
@@ -595,6 +610,7 @@ impl CMakeConfig {
 
     /// Run CMake build step
     pub fn build(&self) -> Result<()> {
+        let _timing = self.timings.stage(format!("{} / build", self.timing_label));
         let cmake = Self::find_cmake()?;
 
         let mut cmd = Command::new(&cmake);
@@ -642,6 +658,7 @@ impl CMakeConfig {
 
     /// Run CMake install step
     pub fn install(&self) -> Result<()> {
+        let _timing = self.timings.stage(format!("{} / install", self.timing_label));
         let cmake = Self::find_cmake()?;
 
         let mut cmd = Command::new(&cmake);

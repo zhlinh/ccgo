@@ -850,6 +850,7 @@ impl BuildCommand {
                     cache_tool.as_deref(),
                     jobs,
                     &resolved_stl,
+                    None,
                 );
                 Ok(())
             }
@@ -876,6 +877,12 @@ impl BuildCommand {
 
         let cache_tool = ctx.compiler_cache()?.map(|c| c.tool_name().to_string());
         let jobs = ctx.jobs();
+        eprintln!(
+            "Compile parallelism: requested={}, effective={jobs} (bounded by available CPUs)",
+            ctx.options
+                .jobs
+                .map_or_else(|| "auto".to_string(), |n| n.to_string())
+        );
 
         let results = match self.target {
             BuildTarget::All => build_all(ctx)?,
@@ -900,6 +907,7 @@ impl BuildCommand {
                 ctx.options.stl.as_deref(),
                 ctx.config.android.as_ref().and_then(|a| a.stl.as_deref()),
             ),
+            Some(ctx.timings.report(false, Some(true))),
         );
 
         Ok(results)
@@ -915,10 +923,12 @@ impl BuildCommand {
     /// Publishing uses this to build an AAR and upload it directly, without the
     /// Gradle publish task.
     pub fn build_artifacts(self, verbose: bool) -> Result<Vec<BuildResult>> {
+        let mut command_timer = crate::builder::timing::CommandTimer::start();
         let current_dir = std::env::current_dir()?;
 
         if self.workspace || self.package.is_some() {
             self.execute_workspace_build(&current_dir, verbose)?;
+            command_timer.success = Some(true);
             return Ok(Vec::new());
         }
 
@@ -932,6 +942,7 @@ impl BuildCommand {
         let config = CcgoConfig::load()?;
         let project_root = current_dir;
         let package = config.require_package()?.clone();
+        self.initialize_performance_report(&project_root, &config, &mut command_timer);
 
         if !self.no_fetch {
             crate::commands::fetch::auto_fetch_if_needed(&project_root, &config, verbose)?;
@@ -955,14 +966,44 @@ impl BuildCommand {
 
         let options = self.create_build_options(verbose)?;
         let options = Self::apply_profile_scalars(options, &config, &self)?;
-        let ctx = BuildContext::new(project_root, config, options);
+        let mut ctx = BuildContext::new(project_root, config, options);
+        ctx.timings = command_timer.timings.clone();
+        ctx.timings.set_effective_jobs(ctx.jobs());
 
         if use_docker {
             self.handle_docker_build(ctx, &package, verbose)?;
+            command_timer.success = Some(true);
             return Ok(Vec::new());
         }
 
-        self.execute_native_build(&ctx, &package, verbose)
+        let result = self.execute_native_build(&ctx, &package, verbose);
+        command_timer.success = Some(result.is_ok());
+        result
+    }
+
+    fn initialize_performance_report(
+        &self,
+        project_root: &Path,
+        config: &CcgoConfig,
+        timer: &mut crate::builder::timing::CommandTimer,
+    ) {
+        let build_dir = project_root.join(config.build_dir_name());
+        let docker = self.should_use_docker(&self.target);
+        let machine = crate::builder::machine::MachineSnapshot::collect(
+            project_root,
+            &build_dir,
+            docker,
+        );
+        machine.print();
+        timer.timings.set_machine(machine, self.jobs);
+        timer.report_path = Some(build_dir.join("meta").join(format!(
+            "build-performance-{}-{}.json",
+            chrono::Utc::now().format("%Y%m%dT%H%M%S%.9f"),
+            std::process::id()
+        )));
+        if docker {
+            eprintln!("  Resource snapshot scope: ccgo caller host, not the Docker build container");
+        }
     }
 
     /// Execute build for workspace members
@@ -1133,6 +1174,7 @@ impl BuildCommand {
             cache_tool.as_deref(),
             jobs,
             &resolved_stl,
+            None,
         );
 
         Ok(results)
@@ -1201,6 +1243,7 @@ impl BuildCommand {
         cache_tool: Option<&str>,
         jobs: usize,
         android_stl: &str,
+        performance: Option<crate::builder::timing::PerformanceReport>,
     ) {
         let total_duration: f64 = results.iter().map(|r| r.duration_secs).sum();
 
@@ -1221,8 +1264,9 @@ impl BuildCommand {
             }
         }
 
-        let build_info =
+        let mut build_info =
             create_build_info_full(lib_name, version, platform, project_root, android_stl);
+        build_info.performance = performance.clone();
         print_build_info_json(&build_info);
 
         eprintln!(
@@ -1242,6 +1286,7 @@ impl BuildCommand {
                 results,
                 cache_tool,
                 jobs,
+                performance,
             );
         }
     }
@@ -1254,6 +1299,7 @@ impl BuildCommand {
         results: &[BuildResult],
         cache_tool: Option<&str>,
         jobs: usize,
+        performance: Option<crate::builder::timing::PerformanceReport>,
     ) {
         let total_duration: f64 = results.iter().map(|r| r.duration_secs).sum();
         let _all_archs: Vec<String> = results
@@ -1290,6 +1336,7 @@ impl BuildCommand {
 
         // Create analytics record
         let analytics = BuildAnalytics {
+            performance,
             project: lib_name.to_string(),
             platform: platform.to_string(),
             timestamp: chrono::Local::now().to_rfc3339(),

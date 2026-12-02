@@ -79,6 +79,8 @@ pub struct FileStats {
 /// Build analytics data
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildAnalytics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<super::timing::PerformanceReport>,
     /// Project name
     pub project: String,
     /// Platform name
@@ -341,6 +343,7 @@ impl AnalyticsCollector {
         });
 
         BuildAnalytics {
+            performance: None,
             project: self.project,
             platform: self.platform,
             timestamp: chrono::Local::now().to_rfc3339(),

@@ -173,6 +173,14 @@ ccgo build android --arch arm64-v8a,armeabi-v7a,x86_64 --release \
 
 `--abi-jobs` 默认 `1`，仅控制 Android ABI 并行。实际 worker 数不超过请求值、ABI 数和总 `--jobs` 预算；每个 worker 使用 `floor(jobs / workers)` 个编译 job，不会把每个 ABI 都开到完整的 `-j`。configure 阶段串行以保护共享的源码目录生成文件，编译阶段并行；static/shared 两轮、归档和 Gradle 打包仍按阶段执行。并行任务全部收尾后才返回失败，不会在 worker 尚未退出时开始打包。重复 ABI 或同一 ABI 的别名只构建一次。
 
+总编译并发上限为当前进程可用的逻辑 CPU 数，显式传入 `-j` 也会截断到该上限。检测采用系统可用并发 API（包含受支持的 Linux affinity、cgroup 限制）；检测失败时使用 1 个 job。日志会打印请求值与实际值。该限制作用于单个 ccgo 进程，不会协调同一机器上的多个 CI job。
+
+构建开始时会尽力打印机器资源快照：系统/架构、CPU 型号、可用逻辑 CPU 数、系统报告的频率、内存、swap/分页文件，以及项目与构建目录所在磁盘的可用/总空间。Linux 还会打印宿主机可见负载及可读取的 cgroup v1/v2 CPU、内存、swap 配额、用量和累计 CPU 限流计数。频率能否读取取决于硬件和系统；缺失字段显示 `unavailable`。这些是采样时刻的资源信息，不代表峰值或跑分。系统查询带有超时，读取失败不会阻止构建。Docker 构建会标注快照来自调用 ccgo 的宿主机，不代表构建容器。
+
+性能信息也会以结构化 JSON 保存。SDK 的 `meta/<platform>/build_info.json` 和完整 build-info 日志增加可选的 `performance` 对象；`--analytics` 历史记录保存同一时刻的快照。其中包含 `machine`、请求/实际并发、以秒为数值的阶段耗时及最慢五个阶段。打包时的快照标记 `finalized: false`。命令返回时（包括报告初始化后的报错返回），会把 `finalized: true`、`success` 和实际总耗时写入 `<build_dir>/meta/build-performance-<timestamp>-<pid>.json`，并打印路径。独立文件名避免并发构建相互覆盖。旧 metadata 缺少 `performance` 仍可读取。机器快照包含数值形式的可用 CPU 数和磁盘字节数，以及带有名称、值和单位的资源详情。
+
+无需 `--analytics` 即可查看构建耗时：Android 每个 ABI/linkage 的 native 耗时、CMake configure/build/install 耗时、native 阶段实际经过时间、Gradle assemble 耗时（执行时）以及包含依赖 fetch 的命令总耗时。Top 5 按阶段耗时排序，排除外层 native 汇总，避免重复排名。并行阶段存在重叠，不能直接相加。中断的阶段也会报告已耗时间；该统计是阶段耗时，不是单个源文件的编译耗时。
+
 ccgo 已支持 ccache/sccache，`--cache auto` 默认优先检测 sccache，其次 ccache，没有可用工具时正常构建。显式选择 `--cache ccache` 或 `--cache sccache` 时，工具缺失或无法运行会报错；`--cache none` 会清除之前 configure 留在 CMakeCache 中的 compiler launcher。Docker 构建把参数传入容器，在容器内检测缓存工具。
 
 不同 ABI 不能复用相同目标文件。缓存主要加速相同 ABI、相同编译条件下的后续构建；static/shared 是否命中还取决于宏、PIC、include 和调试信息路径等。查看真实命中统计：

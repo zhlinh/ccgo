@@ -192,6 +192,7 @@ pub fn create_build_info(
     toolchain: Option<&str>,
 ) -> BuildInfo {
     BuildInfo {
+        performance: None,
         project: name.to_string(),
         platform: platform.to_string(),
         version: version.to_string(),
@@ -327,6 +328,7 @@ pub fn create_build_info_full(
     let ccgo_version = env!("CARGO_PKG_VERSION").to_string();
 
     BuildInfoFull {
+        performance: None,
         build_metadata: BuildMetadata {
             version: "1.0".to_string(),
             generated_at: now.format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
@@ -616,6 +618,7 @@ pub fn print_build_info_json(build_info: &BuildInfoFull) {
 /// Archive builder for creating SDK packages
 #[derive(Debug)]
 pub struct ArchiveBuilder {
+    performance: Option<super::timing::BuildTimings>,
     /// Library name
     name: String,
     /// Version
@@ -642,6 +645,11 @@ pub struct ArchiveBuilder {
 }
 
 impl ArchiveBuilder {
+    pub fn with_performance(mut self, timings: super::timing::BuildTimings) -> Self {
+        self.performance = Some(timings);
+        self
+    }
+
     /// Add one build-variant dimension to this archive's name.
     ///
     /// Two builds of the same version can differ in content without differing
@@ -705,6 +713,7 @@ impl ArchiveBuilder {
         let staging_dir = tempfile::tempdir()?.keep();
 
         Ok(Self {
+            performance: None,
             name,
             version: version.into(),
             publish_suffix: publish_suffix.into(),
@@ -823,7 +832,7 @@ impl ArchiveBuilder {
         let file_metadata = collect_file_metadata(&self.staging_dir)?;
 
         // Create build_info.json in meta/{platform}/
-        let build_info = create_build_info(
+        let mut build_info = create_build_info(
             &self.name,
             &self.version,
             &self.platform,
@@ -831,6 +840,7 @@ impl ArchiveBuilder {
             link_type,
             toolchain,
         );
+        build_info.performance = self.performance.as_ref().map(|timings| timings.report(false, None));
         let build_info_path = meta_dir.join(BUILD_INFO_FILE);
         write_build_info(&build_info, &build_info_path)?;
 

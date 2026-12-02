@@ -31,6 +31,16 @@ fn explicit_missing_cache_fails_before_android_toolchain_detection() {
             "{stderr}"
         );
         assert!(!stderr.contains("Android NDK is required"), "{stderr}");
+        assert!(stderr.contains("ccgo build total (wall time)"), "{stderr}");
+        assert!(
+            stderr.contains("Build machine resources (snapshot,"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("CPU logical processors available to this process"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Project disk"), "{stderr}");
     }
 }
 
@@ -113,8 +123,33 @@ endif()
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Android static: 2 ABI workers, 2 compile jobs each (total budget 4)"));
-    assert!(stderr.contains("Android shared: 2 ABI workers, 2 compile jobs each (total budget 4)"));
+    let budget = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4);
+    let workers = budget.min(2);
+    if workers > 1 {
+        for linkage in ["static", "shared"] {
+            assert!(stderr.contains(&format!(
+                "Android {linkage}: {workers} ABI workers, {} compile jobs each (total budget {budget})",
+                budget / workers
+            )), "{stderr}");
+        }
+    }
+    assert!(stderr.contains("Slowest stages (Top 5)"), "{stderr}");
+    assert!(
+        stderr.contains("Android native total (wall time)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("ccgo build total (wall time)"), "{stderr}");
+    for abi in ["arm64-v8a", "armeabi-v7a", "x86_64"] {
+        for linkage in ["static", "shared"] {
+            assert!(
+                stderr.contains(&format!("Android {linkage}/{abi} native elapsed")),
+                "{stderr}"
+            );
+        }
+    }
     for (abi, machine) in [("arm64-v8a", 183u16), ("armeabi-v7a", 40), ("x86_64", 62)] {
         let static_lib = root.path().join(format!(
             "ccgo_build/release/android/static/{abi}/install/lib/libabi_probe.a"
@@ -127,8 +162,23 @@ endif()
         assert!(elf.starts_with(b"\x7fELF"));
         assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), machine);
     }
-    assert!(root
+    let archive_path = root
         .path()
-        .join("target/release/android/ABI_PROBE_ANDROID_SDK-1.0.0.zip")
-        .is_file());
+        .join("target/release/android/ABI_PROBE_ANDROID_SDK-1.0.0.zip");
+    let mut archive = zip::ZipArchive::new(fs::File::open(archive_path).unwrap()).unwrap();
+    let info: serde_json::Value =
+        serde_json::from_reader(archive.by_name("meta/android/build_info.json").unwrap()).unwrap();
+    assert_eq!(info["performance"]["finalized"], false);
+    assert!(info["performance"]["machine"]["available_logical_cpus"].is_number());
+    assert!(info["performance"]["stages"].as_array().unwrap().len() >= 18);
+    let report_path = fs::read_dir(root.path().join("ccgo_build/meta"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(report_path).unwrap()).unwrap();
+    assert_eq!(report["finalized"], true);
+    assert_eq!(report["success"], true);
+    assert_eq!(report["slowest_stages"].as_array().unwrap().len(), 5);
 }

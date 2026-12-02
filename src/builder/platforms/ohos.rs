@@ -1084,6 +1084,7 @@ mod tests {
             git_version: None,
             resolved_profile: None,
             profile_name_override: None,
+            timings: Default::default(),
         };
         assert_eq!(OhosBuilder::har_file_name(&ctx), "DEMO_OHOS_SDK-1.2.3.har");
         ctx.options.variants = vec!["ano".to_string()];

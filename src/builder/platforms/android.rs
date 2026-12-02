@@ -156,6 +156,9 @@ impl AndroidBuilder {
         api_level: u32,
         schedule: &AbiBuildSchedule,
     ) -> Result<PathBuf> {
+        let _timing = ctx
+            .timings
+            .stage(format!("Android {link_type}/{} native", abi.abi_string()));
         let build_dir = ctx
             .cmake_build_dir
             .join(format!("{}/{}", link_type, abi.abi_string()));
@@ -693,6 +696,7 @@ impl AndroidBuilder {
 
     /// Run Gradle assemble task to build AAR
     fn run_gradle_assemble(&self, ctx: &BuildContext, android_project: &Path) -> Result<()> {
+        let _timing = ctx.timings.stage("Gradle assemble");
         let init_script = ctx.cmake_build_dir.join("gradle/aar-packaging.init.gradle");
         std::fs::create_dir_all(init_script.parent().unwrap())?;
         std::fs::write(
@@ -920,7 +924,10 @@ impl PlatformBuilder for AndroidBuilder {
         // Source-only deps: ensure they have artifacts before we compose link lines.
         // (Skips deps whose fingerprint matches and whose lib/<platform>/ already
         // has artifacts on disk; spawns `ccgo build` recursively otherwise.)
-        ctx.materialize_source_deps(self.platform_name())?;
+        {
+            let _timing = ctx.timings.stage("Android source dependencies");
+            ctx.materialize_source_deps(self.platform_name())?;
+        }
 
         let abis = Self::resolve_abis(ctx)?;
         let api_level = DEFAULT_API_LEVEL;
@@ -941,8 +948,10 @@ impl PlatformBuilder for AndroidBuilder {
         let symbols_staging = ctx.cmake_build_dir.join("symbols_staging");
         std::fs::create_dir_all(&symbols_staging)?;
 
-        let built_link_types =
-            self.build_static_and_shared(ctx, &ndk, &abis, api_level, &archive, &symbols_staging)?;
+        let built_link_types = {
+            let _timing = ctx.timings.stage("Android native total (wall time)");
+            self.build_static_and_shared(ctx, &ndk, &abis, api_level, &archive, &symbols_staging)?
+        };
 
         self.add_include_files_if_needed(ctx, &archive)?;
         self.build_aar_and_symbols(ctx, &abis, &built_link_types, &symbols_staging)?;
