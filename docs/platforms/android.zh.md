@@ -100,6 +100,14 @@ ccgo build android --build-as shared   # 仅动态库
 ccgo build android --build-as all     # 两者都有（默认）
 ```
 
+### Native 构建与 AAR 打包的分工
+
+`ccgo build android --release --arch arm64-v8a` 的 native 阶段只构建指定模式和 ABI；默认 `--build-as all` 表示该 ABI 的 static/shared 两份配置。native 产物准备好并暂存到 `jniLibs` 后，Gradle 负责 AAR 组装。
+
+ccgo 会为这次 Gradle 调用传入专用 init 脚本，跳过 `:main_android_sdk:buildLibrariesForMain`、`:main_android_sdk:cleanTheTargetDir` 和根项目的 `:cleanTheTargetDir`。因此打包不会再次按 Gradle 默认 ABI 列表回调 ccgo，也不会删除已准备的输出。不需要为这个行为升级 Gradle 插件；不存在这些任务的项目也可以继续组装。直接执行 Gradle 时不加载该脚本，原来的 native 构建与清理流程保留。
+
+Release 和 Debug 不直接共用 `.o`：优化级别、`NDEBUG`/`DEBUG` 及其他编译条件可能不同。当前 Android `--release` 使用 `RelWithDebInfo`，已经包含调试信息；仅为符号化而构建时通常无需再增加 Debug 配置。只有确实请求两种模式时才需要两套 native 产物。
+
 ## 输出结构
 
 构建后，在 `target/android/` 中查找产物：

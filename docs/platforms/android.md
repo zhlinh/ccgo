@@ -100,6 +100,14 @@ ccgo build android --build-as shared   # Shared library only
 ccgo build android --build-as all     # Both (default)
 ```
 
+### Native Compilation And AAR Packaging
+
+The native phase of `ccgo build android --release --arch arm64-v8a` builds only the requested mode and ABI. Default `--build-as all` produces static/shared configurations for that ABI. After native libraries are staged in `jniLibs`, Gradle assembles the AAR.
+
+For this invocation, ccgo supplies an init script that skips `:main_android_sdk:buildLibrariesForMain`, `:main_android_sdk:cleanTheTargetDir`, and root `:cleanTheTargetDir`. Packaging therefore does not call ccgo again with Gradle's default ABI list or delete prepared outputs. No Gradle plugin upgrade is required; projects without those tasks can also assemble. Direct Gradle invocations do not load the script and retain their normal native build and cleanup behavior.
+
+Release and Debug do not directly share object files: optimization, `NDEBUG`/`DEBUG`, and other compiler inputs can differ. Android `--release` currently uses `RelWithDebInfo`, which already includes debug information; a separate Debug build is usually unnecessary for symbolication alone. Two sets of native artifacts are needed only when both modes are actually requested.
+
 ## Output Structure
 
 After building, find artifacts in `target/android/`:

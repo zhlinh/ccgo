@@ -1,0 +1,14 @@
+// ccgo has already built and staged the native libraries for this invocation.
+// Keep ordinary Gradle builds unchanged; this script is supplied only by ccgo.
+gradle.projectsEvaluated {
+    def excludedPaths = [
+        ':main_android_sdk:buildLibrariesForMain',
+        ':main_android_sdk:cleanTheTargetDir',
+        ':cleanTheTargetDir'
+    ]
+    gradle.rootProject.allprojects { project ->
+        project.tasks.matching { task -> excludedPaths.contains(task.path) }.configureEach {
+            enabled = false
+        }
+    }
+}

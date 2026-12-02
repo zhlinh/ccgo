@@ -693,6 +693,12 @@ impl AndroidBuilder {
 
     /// Run Gradle assemble task to build AAR
     fn run_gradle_assemble(&self, ctx: &BuildContext, android_project: &Path) -> Result<()> {
+        let init_script = ctx.cmake_build_dir.join("gradle/aar-packaging.init.gradle");
+        std::fs::create_dir_all(init_script.parent().unwrap())?;
+        std::fs::write(
+            &init_script,
+            include_str!("../gradle/aar-packaging.init.gradle"),
+        )?;
         let gradlew = if cfg!(target_os = "windows") {
             "gradlew.bat"
         } else {
@@ -715,9 +721,7 @@ impl AndroidBuilder {
             ctx.config.android.as_ref().and_then(|a| a.stl.as_deref()),
         );
 
-        // Same reason as the STL: the plugin calls `ccgo build ... --native-only`
-        // back, and without this that nested build defaults to debug — a
-        // --release AAR would be packed with ccgo_build/debug libraries.
+        // Keep packaging mode consistent with the already staged native libraries.
         let build_type = if ctx.options.release {
             "release"
         } else {
@@ -727,6 +731,8 @@ impl AndroidBuilder {
         let status = std::process::Command::new(gradlew)
             .arg(assemble_task)
             .arg("--no-daemon")
+            .arg("--init-script")
+            .arg(&init_script)
             .arg(format!("-PccgoBuildType={build_type}"))
             .env("CCGO_ANDROID_STL", &stl)
             .env("CCGO_BUILD_TYPE", build_type)
@@ -1228,6 +1234,145 @@ impl Default for AndroidBuilder {
 mod tests {
     use super::*;
     use crate::builder::BuildOptions;
+
+    #[test]
+    #[cfg(unix)]
+    fn gradle_packaging_preserves_mode_and_staged_native_inputs() {
+        use std::os::unix::fs::PermissionsExt;
+        for release in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let android = root.path().join("android");
+            std::fs::create_dir_all(&android).unwrap();
+            let wrapper = android.join("gradlew");
+            std::fs::write(&wrapper, "#!/bin/sh\nprintf '%s\\n' \"$@\" > arguments.txt\nprintf '%s\\n' \"$CCGO_BUILD_TYPE\" \"$CCGO_ANDROID_STL\" > environment.txt\n").unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let config = toml::from_str("[package]\nname='demo'\nversion='1.0.0'\n").unwrap();
+            let ctx = BuildContext::new(
+                root.path().into(),
+                config,
+                BuildOptions {
+                    release,
+                    stl: Some("c++_static".into()),
+                    ..Default::default()
+                },
+            );
+            AndroidBuilder::new()
+                .run_gradle_assemble(&ctx, &android)
+                .unwrap();
+            let mode = if release { "release" } else { "debug" };
+            let arguments = std::fs::read_to_string(android.join("arguments.txt")).unwrap();
+            assert!(arguments.contains(if release {
+                "assembleProdRelease"
+            } else {
+                "assembleProdDebug"
+            }));
+            assert!(arguments.contains("--init-script"));
+            assert!(arguments.contains(&format!("-PccgoBuildType={mode}")));
+            assert_eq!(
+                std::fs::read_to_string(android.join("environment.txt")).unwrap(),
+                format!("{mode}\nc++_static\n")
+            );
+            let script = ctx.cmake_build_dir.join("gradle/aar-packaging.init.gradle");
+            assert_eq!(
+                std::fs::read_to_string(script).unwrap(),
+                include_str!("../gradle/aar-packaging.init.gradle")
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn real_gradle_packages_without_native_callback_or_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(gradle) = std::env::var_os("CCGO_TEST_GRADLE") else {
+            eprintln!("Skipping Gradle graph regression: CCGO_TEST_GRADLE is unset");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let android = root.path().join("android");
+        let module = android.join("main_android_sdk");
+        let jni = module.join("src/main/jniLibs/arm64-v8a");
+        std::fs::create_dir_all(&jni).unwrap();
+        std::fs::write(jni.join("libdemo.so"), "staged native arm64").unwrap();
+        std::fs::write(
+            android.join("settings.gradle"),
+            "rootProject.name='packaging'\ninclude ':main_android_sdk'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            android.join("build.gradle"),
+            r#"
+tasks.register('cleanTheTargetDir') {
+    doLast { file('root-clean-ran').text = 'unexpected' }
+}
+project(':main_android_sdk') { sdk ->
+    tasks.register('cleanTheTargetDir') {
+        doLast { sdk.file('module-clean-ran').text = 'unexpected' }
+    }
+    tasks.register('buildLibrariesForMain') {
+        dependsOn('cleanTheTargetDir', ':cleanTheTargetDir')
+        doLast { sdk.file('native-callback-ran').text = 'unexpected debug / extra ABI builds' }
+    }
+    ['Release', 'Debug'].each { mode ->
+        tasks.register("assembleProd${mode}") {
+            dependsOn('buildLibrariesForMain', ':cleanTheTargetDir')
+            doLast {
+                assert !rootProject.file('root-clean-ran').exists()
+                assert !sdk.file('module-clean-ran').exists()
+                assert !sdk.file('native-callback-ran').exists()
+                assert sdk.property('ccgoBuildType') == mode.toLowerCase()
+                assert sdk.file('src/main/jniLibs/arm64-v8a/libdemo.so').text == 'staged native arm64'
+                assert sdk.file('src/main/jniLibs').list().toList() == ['arm64-v8a']
+                sdk.file("assembled-${mode}").text = 'packaged without recompilation'
+            }
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let wrapper = android.join("gradlew");
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\nexec \"$CCGO_TEST_GRADLE\" --offline --console=plain \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for release in [true, false] {
+            let config = toml::from_str("[package]\nname='demo'\nversion='1.0.0'\n").unwrap();
+            let ctx = BuildContext::new(
+                root.path().into(),
+                config,
+                BuildOptions {
+                    release,
+                    ..Default::default()
+                },
+            );
+            AndroidBuilder::new()
+                .run_gradle_assemble(&ctx, &android)
+                .unwrap();
+            assert!(module
+                .join(if release {
+                    "assembled-Release"
+                } else {
+                    "assembled-Debug"
+                })
+                .is_file());
+        }
+        // The same project's standalone Gradle callback still executes normally.
+        let status = std::process::Command::new(gradle)
+            .current_dir(&android)
+            .args([
+                "--offline",
+                "--no-daemon",
+                ":main_android_sdk:buildLibrariesForMain",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(module.join("native-callback-ran").is_file());
+        assert!(android.join("root-clean-ran").is_file());
+    }
 
     #[test]
     fn abi_schedule_bounds_total_compile_jobs() {
