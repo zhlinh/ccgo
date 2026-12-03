@@ -2,6 +2,8 @@
 
 使用 CCGO 为 Windows 构建 C++ 库的完整指南。
 
+原生 MSVC 构建默认使用 `toolset = "v142"` 和 `runtime_library = "MT"`，通过 `[platforms.windows.msvc]` 配置。Debug 使用 MTd；较新 Visual Studio 需要额外安装 v142 工具集。Docker/xwin 使用 Clang，无法保证 v142，因此 MSVC 构建会报错；跨平台构建请使用 `--toolchain mingw`。
+
 ## 概述
 
 CCGO 提供全面的 Windows 支持：
@@ -365,10 +367,9 @@ type = "both"                  # static、shared 或 both
 [build]
 cpp_standard = "17"            # C++ 标准
 
-[windows]
-subsystem = "console"          # console 或 windows
-runtime_library = "MD"         # MT、MD、MTd、MDd（仅 MSVC）
-windows_sdk_version = "10.0"   # Windows SDK 版本
+[platforms.windows.msvc]
+toolset = "v142"
+runtime_library = "MT"
 ```
 
 ### CMake 变量
@@ -455,9 +456,9 @@ ccgo build windows --toolchain all
 选择正确的 CRT 链接：
 
 ```toml
-[windows]
-runtime_library = "MD"  # 动态 CRT（推荐）
-# runtime_library = "MT"  # 静态 CRT（更大，无依赖）
+[platforms.windows.msvc]
+runtime_library = "MT"  # 静态 CRT（默认）
+# runtime_library = "MD"  # 动态 CRT
 ```
 
 ### 4. 在分发中包含 DLL
@@ -588,7 +589,7 @@ cxxflags = [
 用于无需 Visual C++ 可再发行组件的部署：
 
 ```toml
-[windows]
+[platforms.windows.msvc]
 runtime_library = "MT"       # 静态 CRT
 ```
 

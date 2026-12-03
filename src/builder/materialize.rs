@@ -114,7 +114,13 @@ fn normalize_path_for_cache(path: &Path) -> String {
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     abs.to_string_lossy()
         .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':') { '-' } else { c })
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':') {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .trim_start_matches('-')
         .to_string()
@@ -177,8 +183,7 @@ pub fn write_fingerprint(path: &Path, value: &str) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    std::fs::write(path, value)
-        .with_context(|| format!("failed to write {}", path.display()))
+    std::fs::write(path, value).with_context(|| format!("failed to write {}", path.display()))
 }
 
 /// For each declared dep that ships source we can rebuild from, spawn
@@ -210,6 +215,31 @@ pub fn materialize_source_deps_inner(
     ccgo_bin: &str,
     cache_base: &Path,
 ) -> Result<()> {
+    materialize_source_deps_with_msvc(
+        project_root,
+        platform,
+        archs,
+        release,
+        dep_hints,
+        ccgo_bin,
+        cache_base,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn materialize_source_deps_with_msvc(
+    project_root: &Path,
+    platform: &str,
+    archs: &[String],
+    release: bool,
+    dep_hints: &[(String, Option<Linkage>)],
+    ccgo_bin: &str,
+    cache_base: &Path,
+    msvc: Option<&crate::config::WindowsMsvcConfig>,
+    toolchain: Option<&str>,
+) -> Result<()> {
     let platform_lc = platform.to_lowercase();
     let request = MaterializeRequest {
         project_root,
@@ -218,6 +248,8 @@ pub fn materialize_source_deps_inner(
         release,
         ccgo_bin,
         cache_base,
+        msvc,
+        toolchain,
     };
     for (dep_name, hint) in dep_hints {
         request.materialize(dep_name, *hint)?;
@@ -232,11 +264,14 @@ struct MaterializeRequest<'a> {
     release: bool,
     ccgo_bin: &'a str,
     cache_base: &'a Path,
+    msvc: Option<&'a crate::config::WindowsMsvcConfig>,
+    toolchain: Option<&'a str>,
 }
 
 impl MaterializeRequest<'_> {
     fn materialize(&self, dep_name: &str, hint: Option<Linkage>) -> Result<()> {
         let Some(dep_root) = self.source_dep_root(dep_name) else {
+            self.check_prebuilt_msvc(dep_name)?;
             return Ok(());
         };
 
@@ -248,7 +283,7 @@ impl MaterializeRequest<'_> {
             self.platform_lc,
             build_as.clone(),
         );
-        let fp_now = compute_source_fingerprint(&dep_root, build_as.clone())?;
+        let fp_now = self.source_fingerprint(&dep_root, dep_name, &build_as)?;
         if self.artifacts_are_current(&dep_root, &fp_path, &fp_now)? {
             return Ok(());
         }
@@ -258,8 +293,58 @@ impl MaterializeRequest<'_> {
             dep_name, self.platform_lc, build_as
         );
         self.run_dep_build(&dep_root, dep_name, &build_as)?;
-        bridge_cmake_build_to_lib(&dep_root, self.platform_lc, self.release)?;
+        if let Some(msvc) = self.msvc {
+            stage_msvc_libraries(&dep_root, msvc, self.release)?;
+            write_msvc_artifacts(&dep_root, msvc, self.release)?;
+        } else {
+            bridge_cmake_build_to_lib(&dep_root, self.platform_lc, self.release)?;
+        }
         write_fingerprint(&fp_path, &fp_now)?;
+        Ok(())
+    }
+
+    fn source_fingerprint(&self, dep_root: &Path, dep_name: &str, build_as: &LinkType) -> Result<String> {
+        let mut fp_now = compute_source_fingerprint(dep_root, build_as.clone())?;
+        if let Some(msvc) = self.msvc {
+            let config = crate::config::CcgoConfig::load_from(dep_root.join("CCGO.toml"))?;
+            if let Some(local) = config
+                .platforms
+                .as_ref()
+                .and_then(|p| p.windows.as_ref())
+                .and_then(|w| w.msvc.as_ref())
+            {
+                ensure!(
+                    local == msvc,
+                    "Dependency '{}' MSVC settings {:?} conflict with consumer {:?}",
+                    dep_name,
+                    local,
+                    msvc
+                );
+            }
+            fp_now.push_str(&format!(
+                "\nmsvc={}:{};release={};archs={:?};toolchain={:?}",
+                msvc.toolset, msvc.runtime_library, self.release, self.archs, self.toolchain
+            ));
+        }
+        Ok(fp_now)
+    }
+
+    fn check_prebuilt_msvc(&self, dep_name: &str) -> Result<()> {
+            if let Some(msvc) = self.msvc {
+                let root = self.project_root.join(".ccgo/deps").join(dep_name);
+                let has_msvc = WalkDir::new(root.join("lib/windows"))
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("lib"))
+                    });
+                if has_msvc {
+                    check_msvc_artifacts(&root, msvc, self.release)?;
+                }
+            }
         Ok(())
     }
 
@@ -274,21 +359,19 @@ impl MaterializeRequest<'_> {
         Some(dep_root)
     }
 
-    fn artifacts_are_current(
-        &self,
-        dep_root: &Path,
-        fp_path: &Path,
-        fp_now: &str,
-    ) -> Result<bool> {
+    fn artifacts_are_current(&self, dep_root: &Path, fp_path: &Path, fp_now: &str) -> Result<bool> {
         let fp_prev = read_fingerprint(fp_path)?;
         let artifacts_present = matches!(
             detect_dep_artifacts(dep_root, self.platform_lc),
             DepArtifacts::Both | DepArtifacts::OnlyStatic | DepArtifacts::OnlyShared
         );
-        if artifacts_present && Some(fp_now) == fp_prev.as_deref() {
+        let abi_matches = self
+            .msvc
+            .map_or(true, |msvc| check_msvc_artifacts(dep_root, msvc, self.release).is_ok());
+        if artifacts_present && abi_matches && Some(fp_now) == fp_prev.as_deref() {
             return Ok(true);
         }
-        if artifacts_present && fp_prev.is_none() {
+        if artifacts_present && fp_prev.is_none() && self.msvc.is_none() {
             write_fingerprint(fp_path, fp_now)?;
             return Ok(true);
         }
@@ -308,6 +391,12 @@ impl MaterializeRequest<'_> {
             command.arg("--arch").arg(self.archs.join(","));
         }
         command.arg("--build-as").arg(build_as.to_string());
+        if let Some(msvc) = self.msvc {
+            command
+                .arg("--toolchain")
+                .arg(self.toolchain.unwrap_or("msvc"));
+            command.env("CCGO_INTERNAL_MSVC_CONFIG", serde_json::to_string(msvc)?);
+        }
 
         let status = command.status().with_context(|| {
             format!(
@@ -330,6 +419,222 @@ impl MaterializeRequest<'_> {
             self.platform_lc,
             build_as,
         );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct MsvcArtifacts {
+    #[serde(flatten)]
+    config: crate::config::WindowsMsvcConfig,
+    release: bool,
+}
+
+pub fn write_msvc_artifacts(
+    root: &Path,
+    config: &crate::config::WindowsMsvcConfig,
+    release: bool,
+) -> Result<PathBuf> {
+    let path = root.join("lib/windows/msvc.json");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&MsvcArtifacts {
+            config: config.clone(),
+            release,
+        })?,
+    )?;
+    Ok(path)
+}
+
+fn check_msvc_artifacts(
+    root: &Path,
+    config: &crate::config::WindowsMsvcConfig,
+    release: bool,
+) -> Result<()> {
+    let path = root.join("lib/windows/msvc.json");
+    let metadata: MsvcArtifacts = serde_json::from_slice(&std::fs::read(&path)
+        .with_context(|| format!("Cannot verify MSVC dependency at {}: missing lib/windows/msvc.json; rebuild it with this ccgo version", root.display()))?)?;
+    let expected = MsvcArtifacts {
+        config: config.clone(),
+        release,
+    };
+    ensure!(
+        metadata == expected,
+        "MSVC dependency at {} has {:?}, consumer requires {:?}; rebuild the dependency",
+        root.display(),
+        metadata,
+        expected
+    );
+    Ok(())
+}
+
+fn stage_msvc_libraries(
+    root: &Path,
+    config: &crate::config::WindowsMsvcConfig,
+    release: bool,
+) -> Result<()> {
+    let platform = find_dep_build_platform_dir(root, "windows", release)
+        .context("MSVC dependency build did not produce a Windows build directory")?;
+    for link_type in ["static", "shared"] {
+        let arch_dir = platform.join(link_type);
+        if !arch_dir.is_dir() {
+            continue;
+        }
+        for arch in std::fs::read_dir(arch_dir)?.flatten() {
+            for (build_name, family) in [
+                (
+                    format!("msvc-{}-{}", config.toolset, config.runtime_library),
+                    "msvc",
+                ),
+                ("mingw".to_string(), "mingw"),
+            ] {
+                let build = arch.path().join(build_name);
+                if !build.is_dir() {
+                    continue;
+                }
+                let dest = root
+                    .join("lib/windows")
+                    .join(link_type)
+                    .join(arch.file_name())
+                    .join(family);
+                std::fs::create_dir_all(&dest)?;
+                // Prefer ccgo's merged output; fall back to upstream install trees.
+                for extension in ["lib", "dll", "a"] {
+                    for directory in ["out", "install/lib", "install/bin", "lib", "bin"] {
+                        let source = build.join(directory);
+                        let Ok(entries) = std::fs::read_dir(source) else {
+                            continue;
+                        };
+                        let mut copied = false;
+                        for entry in entries.flatten() {
+                            if entry.path().is_file()
+                                && entry
+                                    .path()
+                                    .extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+                            {
+                                std::fs::copy(entry.path(), dest.join(entry.file_name()))?;
+                                copied = true;
+                            }
+                        }
+                        if copied {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod msvc_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_requires_matching_toolset_runtime_and_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = crate::config::WindowsMsvcConfig::default();
+        assert!(check_msvc_artifacts(temp.path(), &config, true).is_err());
+        write_msvc_artifacts(temp.path(), &config, true).unwrap();
+        check_msvc_artifacts(temp.path(), &config, true).unwrap();
+        assert!(check_msvc_artifacts(temp.path(), &config, false).is_err());
+        for other in [
+            crate::config::WindowsMsvcConfig {
+                toolset: "v143".into(),
+                ..config.clone()
+            },
+            crate::config::WindowsMsvcConfig {
+                runtime_library: "MD".into(),
+                ..config.clone()
+            },
+        ] {
+            assert!(check_msvc_artifacts(temp.path(), &other, true).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_build_inherits_settings_and_invalidates_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dep = root.join(".ccgo/deps/leaf");
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::write(
+            dep.join("CCGO.toml"),
+            "[package]\nname='leaf'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        let bin = root.join("fake-ccgo");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+echo "$CCGO_INTERNAL_MSVC_CONFIG" >> received.jsonl
+echo "$*" >> received.args
+mkdir -p ccgo_build/release/windows/static/x86_64/msvc-v142-MT/out
+mkdir -p ccgo_build/release/windows/static/x86_64/msvc-v143-MT/out
+echo library > ccgo_build/release/windows/static/x86_64/msvc-v142-MT/out/leaf.lib
+echo library > ccgo_build/release/windows/static/x86_64/msvc-v143-MT/out/leaf.lib
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = crate::config::WindowsMsvcConfig::default();
+        let archs = vec!["x86_64".into()];
+        let hints = vec![("leaf".into(), Some(Linkage::StaticExternal))];
+        let cache = root.join("cache");
+        let run = |config: &crate::config::WindowsMsvcConfig| {
+            materialize_source_deps_with_msvc(
+                root,
+                "windows",
+                &archs,
+                true,
+                &hints,
+                bin.to_str().unwrap(),
+                &cache,
+                Some(config),
+                Some("msvc"),
+            )
+        };
+        run(&config).unwrap();
+        run(&config).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dep.join("received.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        let other = crate::config::WindowsMsvcConfig {
+            toolset: "v143".into(),
+            ..config
+        };
+        run(&other).unwrap();
+        let received = std::fs::read_to_string(dep.join("received.jsonl")).unwrap();
+        assert_eq!(received.lines().count(), 2);
+        assert_eq!(
+            serde_json::from_str::<crate::config::WindowsMsvcConfig>(
+                received.lines().last().unwrap()
+            )
+            .unwrap(),
+            other
+        );
+        assert!(std::fs::read_to_string(dep.join("received.args"))
+            .unwrap()
+            .contains("--toolchain msvc"));
+        assert!(dep
+            .join("lib/windows/static/x86_64/msvc/leaf.lib")
+            .is_file());
+        check_msvc_artifacts(&dep, &other, true).unwrap();
+        std::fs::write(
+            dep.join("CCGO.toml"),
+            "[package]\nname='leaf'\nversion='1.0.0'\n[platforms.windows.msvc]\ntoolset='v142'\n",
+        )
+        .unwrap();
+        assert!(run(&other).unwrap_err().to_string().contains("conflict"));
     }
 }
 
@@ -439,12 +744,11 @@ fn bridge_cmake_build_to_lib(dep_root: &Path, platform: &str, release: bool) -> 
         // sees the bundles at the depth it expects.
         let xcfw_intermediate = cmake_link_dir.join("xcframework");
         if xcfw_intermediate.is_dir() {
-            std::fs::create_dir_all(&lib_link_dir).with_context(|| {
-                format!("failed to create {}", lib_link_dir.display())
-            })?;
-            for entry in std::fs::read_dir(&xcfw_intermediate).with_context(|| {
-                format!("failed to read {}", xcfw_intermediate.display())
-            })? {
+            std::fs::create_dir_all(&lib_link_dir)
+                .with_context(|| format!("failed to create {}", lib_link_dir.display()))?;
+            for entry in std::fs::read_dir(&xcfw_intermediate)
+                .with_context(|| format!("failed to read {}", xcfw_intermediate.display()))?
+            {
                 let entry = entry?;
                 if entry
                     .file_name()
@@ -457,9 +761,8 @@ fn bridge_cmake_build_to_lib(dep_root: &Path, platform: &str, release: bool) -> 
         } else {
             // Non-Apple: the cmake_build subtree mirrors
             // `<link_type>/<arch>/<lib>`. A wholesale link is enough.
-            std::fs::create_dir_all(&lib_platform).with_context(|| {
-                format!("failed to create {}", lib_platform.display())
-            })?;
+            std::fs::create_dir_all(&lib_platform)
+                .with_context(|| format!("failed to create {}", lib_platform.display()))?;
             create_dir_link(&cmake_link_dir, &lib_link_dir)?;
         }
     }
@@ -590,7 +893,10 @@ mod tests {
         fs::write(dep.join("src/leaf.cc"), "int x() { return 42; }\n").unwrap();
 
         let fp2 = compute_source_fingerprint(&dep, LinkType::All).unwrap();
-        assert_ne!(fp1, fp2, "fingerprint should change when src content changes");
+        assert_ne!(
+            fp1, fp2,
+            "fingerprint should change when src content changes"
+        );
     }
 
     #[test]
@@ -670,7 +976,11 @@ mod tests {
         // tests/, not for in-source #[cfg(test)] modules. Resolve under
         // target/<profile>/ — `cargo test` builds the binary into the
         // same profile dir as the test runner.
-        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
         let ccgo_bin = manifest_dir.join("target").join(profile).join("ccgo");
         assert!(
             ccgo_bin.exists(),

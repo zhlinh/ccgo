@@ -1428,11 +1428,124 @@ pub struct WindowsConfig {
     /// Toolchain (all, msvc, mingw)
     pub toolchain: Option<String>,
 
+    pub msvc: Option<WindowsMsvcConfig>,
+
     pub default_dep_linkage: Option<Linkage>,
     pub dep_linkage_on_shared: Option<Linkage>,
     pub dep_linkage_on_static: Option<Linkage>,
 
     pub build: Option<PlatformBuildConfig>,
+}
+
+/// Native MSVC ABI settings shared by a consumer and its source dependencies.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowsMsvcConfig {
+    pub toolset: String,
+    pub runtime_library: String,
+}
+
+impl Default for WindowsMsvcConfig {
+    fn default() -> Self {
+        Self {
+            toolset: "v142".into(),
+            runtime_library: "MT".into(),
+        }
+    }
+}
+
+impl WindowsMsvcConfig {
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.toolset.as_str(), "v141" | "v142" | "v143" | "v145"),
+            "Unsupported MSVC toolset '{}'; expected v141, v142, v143 or v145",
+            self.toolset
+        );
+        anyhow::ensure!(
+            matches!(self.runtime_library.as_str(), "MT" | "MD"),
+            "MSVC runtime_library must be MT or MD (Debug uses MTd or MDd automatically)"
+        );
+        Ok(())
+    }
+
+    pub fn cmake_runtime(&self) -> &'static str {
+        if self.runtime_library == "MD" {
+            "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+        } else {
+            "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        }
+    }
+}
+
+#[cfg(test)]
+mod windows_msvc_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_overrides() {
+        let default = WindowsMsvcConfig::default();
+        assert_eq!(default.toolset, "v142");
+        assert_eq!(default.runtime_library, "MT");
+        let base = "[package]\nname='probe'\nversion='1.0.0'\n";
+        let empty = CcgoConfig::parse(base).unwrap();
+        assert_eq!(empty.windows_msvc().unwrap(), default);
+        let partial = CcgoConfig::parse(&format!(
+            "{base}\n[platforms.windows.msvc]\ntoolset='v143'\n"
+        ))
+        .unwrap();
+        let msvc = partial.windows_msvc().unwrap();
+        assert_eq!(msvc.toolset, "v143");
+        assert_eq!(msvc.runtime_library, "MT");
+        let dynamic = CcgoConfig::parse(&format!(
+            "{base}\n[platforms.windows.msvc]\nruntime_library='MD'\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            dynamic.windows_msvc().unwrap().cmake_runtime(),
+            "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+        );
+    }
+
+    #[test]
+    fn invalid_settings_are_rejected_on_load() {
+        for setting in [
+            "toolset='2019'",
+            "runtime_library='MTd'",
+            "runtime_library='other'",
+            "toolsset='v142'",
+        ] {
+            assert!(CcgoConfig::parse(&format!("[package]\nname='probe'\nversion='1.0.0'\n[platforms.windows.msvc]\n{setting}\n")).is_err(), "{setting}");
+        }
+    }
+}
+
+impl CcgoConfig {
+    pub fn windows_msvc(&self) -> Result<WindowsMsvcConfig> {
+        let configured = self
+            .platforms
+            .as_ref()
+            .and_then(|p| p.windows.as_ref())
+            .and_then(|w| w.msvc.as_ref());
+        // Recursive dependency builds inherit the root consumer's ABI contract.
+        let resolved = match std::env::var("CCGO_INTERNAL_MSVC_CONFIG") {
+            Ok(value) => {
+                let inherited: WindowsMsvcConfig = serde_json::from_str(&value)?;
+                if let Some(local) = configured {
+                    anyhow::ensure!(
+                        local == &inherited,
+                        "Dependency MSVC settings {:?} conflict with consumer {:?}",
+                        local,
+                        inherited
+                    );
+                }
+                inherited
+            }
+            Err(std::env::VarError::NotPresent) => configured.cloned().unwrap_or_default(),
+            Err(error) => return Err(error.into()),
+        };
+        resolved.validate()?;
+        Ok(resolved)
+    }
 }
 
 /// Linux platform configuration
@@ -1487,6 +1600,9 @@ impl CcgoConfig {
     /// Parse configuration from TOML string
     pub fn parse(content: &str) -> Result<Self> {
         let mut config: Self = toml::from_str(content).context("Failed to parse CCGO.toml")?;
+        if let Some(msvc) = config.platforms.as_ref().and_then(|p| p.windows.as_ref()).and_then(|w| w.msvc.as_ref()) {
+            msvc.validate()?;
+        }
 
         // Validate: must have either package or workspace
         if config.package.is_none() && config.workspace.is_none() {

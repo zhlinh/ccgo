@@ -287,6 +287,19 @@ elseif(APPLE)
     endif()
 
 elseif(MSVC)
+    # CMP0091 NEW selects the CRT through target properties instead of /MD flags.
+    # Debug selects the corresponding debug CRT for either runtime family.
+    if(NOT DEFINED CCGO_MSVC_RUNTIME_LIBRARY)
+        set(CCGO_MSVC_RUNTIME_LIBRARY "MT")
+    endif()
+    if(CCGO_MSVC_RUNTIME_LIBRARY STREQUAL "MT")
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    elseif(CCGO_MSVC_RUNTIME_LIBRARY STREQUAL "MD")
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    else()
+        message(FATAL_ERROR "CCGO_MSVC_RUNTIME_LIBRARY must be MT or MD")
+    endif()
+
     add_definitions(-DCMAKE_CXX_STANDARD=${CCGO_CONFIG_CMAKE_CXX_STANDARD})
 
     # pthreadVC2 import by static
@@ -323,12 +336,20 @@ elseif(MSVC)
         CMAKE_CXX_FLAGS
         CMAKE_CXX_FLAGS_DEBUG
         CMAKE_CXX_FLAGS_RELEASE
+        CMAKE_CXX_FLAGS_RELWITHDEBINFO
+        CMAKE_CXX_FLAGS_MINSIZEREL
         CMAKE_C_FLAGS
         CMAKE_C_FLAGS_DEBUG
-        CMAKE_C_FLAGS_RELEASE)
+        CMAKE_C_FLAGS_RELEASE
+        CMAKE_C_FLAGS_RELWITHDEBINFO
+        CMAKE_C_FLAGS_MINSIZEREL)
 
     foreach(CompilerFlag ${CompilerFlags})
-        string(REPLACE "/MD" "/MT" ${CompilerFlag} "${${CompilerFlag}}")
+        if(CCGO_MSVC_RUNTIME_LIBRARY STREQUAL "MT")
+            string(REPLACE "/MD" "/MT" ${CompilerFlag} "${${CompilerFlag}}")
+        else()
+            string(REPLACE "/MT" "/MD" ${CompilerFlag} "${${CompilerFlag}}")
+        endif()
     endforeach()
 
     add_compile_options("$<$<C_COMPILER_ID:MSVC>:/utf-8>")

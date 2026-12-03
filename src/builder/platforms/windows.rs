@@ -381,10 +381,13 @@ impl WindowsBuilder {
     /// Build for a specific link type with MSVC for a target architecture.
     /// Supports both native Windows (Visual Studio) and Linux (xwin + clang-cl).
     fn build_with_msvc(&self, ctx: &BuildContext, link_type: &str, arch: &str) -> Result<PathBuf> {
-        let msvc = MsvcToolchain::detect_for_arch(arch)?;
-        let build_dir = ctx
-            .cmake_build_dir
-            .join(format!("{}/{}/msvc", link_type, arch));
+        let config = ctx.config.windows_msvc()?;
+        Self::validate_msvc_user_settings(ctx, &config)?;
+        let msvc = MsvcToolchain::detect_for_config(arch, &config)?;
+        let build_dir = ctx.cmake_build_dir.join(format!(
+            "{}/{}/msvc-{}-{}",
+            link_type, arch, config.toolset, config.runtime_library
+        ));
         let install_dir = build_dir.join("install");
         let build_shared = link_type == "shared";
 
@@ -401,11 +404,59 @@ impl WindowsBuilder {
             cmake = cmake.variable(&name, &value);
         }
 
+        cmake = cmake
+            .variable(
+                "CMAKE_GENERATOR_INSTANCE",
+                msvc.path().unwrap().display().to_string(),
+            )
+            .variable("CMAKE_GENERATOR_TOOLSET", &config.toolset)
+            .variable("CMAKE_POLICY_DEFAULT_CMP0091", "NEW")
+            .variable("CCGO_MSVC_RUNTIME_LIBRARY", &config.runtime_library)
+            .variable("CMAKE_MSVC_RUNTIME_LIBRARY", config.cmake_runtime());
+
         cmake = Self::apply_common_cmake_options(cmake, ctx, build_shared)?;
 
         cmake.configure_build_install()?;
 
         Ok(build_dir)
+    }
+
+    fn validate_msvc_user_settings(
+        ctx: &BuildContext,
+        config: &crate::config::WindowsMsvcConfig,
+    ) -> Result<()> {
+        let user = ctx.cmake_user_config("windows");
+        for arg in &user.arguments {
+            if arg.starts_with("-T")
+                || arg.starts_with("-G")
+                || [
+                    "CMAKE_GENERATOR_TOOLSET",
+                    "CMAKE_GENERATOR_INSTANCE",
+                    "CMAKE_GENERATOR",
+                    "CMAKE_MSVC_RUNTIME_LIBRARY",
+                    "CCGO_MSVC_RUNTIME_LIBRARY",
+                ]
+                .iter()
+                .any(|name| {
+                    arg.starts_with(&format!("-D{name}=")) || arg.starts_with(&format!("-D{name}:"))
+                })
+            {
+                bail!("Configure the MSVC toolset and runtime in [platforms.windows.msvc], not through CMake argument '{}'", arg);
+            }
+        }
+        for flag in user
+            .c_flags
+            .iter()
+            .chain(&user.cpp_flags)
+            .flat_map(|flags| flags.split_whitespace())
+        {
+            if matches!(flag, "/MT" | "/MTd" | "/MD" | "/MDd")
+                && flag.trim_end_matches('d') != format!("/{}", config.runtime_library)
+            {
+                bail!("Compiler flag '{}' conflicts with [platforms.windows.msvc].runtime_library = '{}'", flag, config.runtime_library);
+            }
+        }
+        Ok(())
     }
 
     /// Scan `lib_dir` and add files with `extension` to `libs`, skipping duplicates by filename
@@ -582,6 +633,28 @@ impl WindowsBuilder {
 
         cmake_cmd.arg(format!("-DCCGO_LIB_NAME={}", ctx.lib_name()));
 
+        if generator.starts_with("Visual Studio") {
+            let config = ctx.config.windows_msvc()?;
+            Self::validate_msvc_user_settings(ctx, &config)?;
+            let msvc = MsvcToolchain::detect_for_config("x86_64", &config)?;
+            cmake_cmd
+                .arg(format!(
+                    "-DCMAKE_GENERATOR_INSTANCE={}",
+                    msvc.path().unwrap().display()
+                ))
+                .arg("-T")
+                .arg(&config.toolset)
+                .arg("-DCMAKE_POLICY_DEFAULT_CMP0091=NEW")
+                .arg(format!(
+                    "-DCCGO_MSVC_RUNTIME_LIBRARY={}",
+                    config.runtime_library
+                ))
+                .arg(format!(
+                    "-DCMAKE_MSVC_RUNTIME_LIBRARY={}",
+                    config.cmake_runtime()
+                ));
+        }
+
         if ctx.options.verbose {
             eprintln!("CMake configure: {:?}", cmake_cmd);
         }
@@ -649,8 +722,10 @@ impl WindowsBuilder {
         // Determine generator from the selected toolchain. When several are
         // available (`all`), prefer Visual Studio as before.
         let toolchains = Self::selected_toolchains(&ctx.options)?;
+        let msvc;
         let (generator, toolchain_name) = if toolchains.contains(&WindowsToolchain::MSVC) {
-            ("Visual Studio 17 2022", "MSVC")
+            msvc = MsvcToolchain::detect_for_config("x86_64", &ctx.config.windows_msvc()?)?;
+            (msvc.cmake_generator(), "MSVC")
         } else {
             ("CodeLite - MinGW Makefiles", "MinGW")
         };
@@ -722,10 +797,10 @@ impl WindowsBuilder {
     }
 
     /// Validate the MSVC toolchain and optionally print its version
-    fn validate_msvc_toolchain(verbose: bool) -> Result<()> {
-        let msvc = MsvcToolchain::detect()?;
+    fn validate_msvc_toolchain(ctx: &BuildContext) -> Result<()> {
+        let msvc = MsvcToolchain::detect_for_config("x86_64", &ctx.config.windows_msvc()?)?;
         msvc.validate()?;
-        if verbose {
+        if ctx.options.verbose {
             eprintln!(
                 "Using MSVC {} at {}",
                 msvc.version(),
@@ -821,6 +896,16 @@ impl WindowsBuilder {
         Ok(())
     }
 
+    fn add_msvc_metadata(ctx: &BuildContext, archive: &ArchiveBuilder, has_msvc: bool) -> Result<()> {
+        if has_msvc {
+            let metadata = crate::builder::materialize::write_msvc_artifacts(
+                &ctx.output_dir, &ctx.config.windows_msvc()?, ctx.options.release)?;
+            archive.add_file(&metadata, "lib/windows/msvc.json")?;
+        }
+
+        Ok(())
+    }
+
     /// Remove a list of directories if they exist, surfacing errors with context
     fn remove_dirs_if_exist(dirs: &[PathBuf]) -> Result<()> {
         for dir in dirs {
@@ -861,7 +946,7 @@ impl PlatformBuilder for WindowsBuilder {
         for toolchain in &toolchains {
             match toolchain {
                 WindowsToolchain::MinGW => Self::validate_mingw_toolchain(ctx.options.verbose)?,
-                WindowsToolchain::MSVC => Self::validate_msvc_toolchain(ctx.options.verbose)?,
+                WindowsToolchain::MSVC => Self::validate_msvc_toolchain(ctx)?,
             }
         }
         Ok(())
@@ -885,6 +970,7 @@ impl PlatformBuilder for WindowsBuilder {
         std::fs::create_dir_all(&ctx.output_dir)?;
 
         let archive = ctx.archive_builder("windows", "")?;
+        let has_msvc = toolchains.contains(&WindowsToolchain::MSVC);
 
         let mut symbols = WindowsSymbols::new()?;
         let arches = resolve_arches(ctx);
@@ -897,6 +983,8 @@ impl PlatformBuilder for WindowsBuilder {
         }
 
         Self::add_include_files(ctx, &archive)?;
+
+        Self::add_msvc_metadata(ctx, &archive, has_msvc)?;
 
         let sdk_archive = archive.create_sdk_archive(&arches, &link_type_str)?;
 

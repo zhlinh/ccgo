@@ -2,6 +2,8 @@
 
 Complete guide to building C++ libraries for Windows with CCGO.
 
+Native MSVC builds default to `toolset = "v142"` and `runtime_library = "MT"`, configured through `[platforms.windows.msvc]`. Debug uses MTd; newer Visual Studio installations need the v142 component. Docker/xwin uses Clang and cannot guarantee v142, so MSVC builds fail there; use `--toolchain mingw` for cross-platform builds.
+
 ## Overview
 
 CCGO provides comprehensive Windows support with:
@@ -365,10 +367,9 @@ type = "both"                  # static, shared, or both
 [build]
 cpp_standard = "17"            # C++ standard
 
-[windows]
-subsystem = "console"          # console or windows
-runtime_library = "MD"         # MT, MD, MTd, MDd (MSVC only)
-windows_sdk_version = "10.0"   # Windows SDK version
+[platforms.windows.msvc]
+toolset = "v142"
+runtime_library = "MT"
 ```
 
 ### CMake Variables
@@ -455,9 +456,9 @@ Always use `__declspec(dllexport/dllimport)`:
 Choose correct CRT linking:
 
 ```toml
-[windows]
-runtime_library = "MD"  # Dynamic CRT (recommended)
-# runtime_library = "MT"  # Static CRT (larger, no dependencies)
+[platforms.windows.msvc]
+runtime_library = "MT"  # Static CRT (default)
+# runtime_library = "MD"  # Dynamic CRT
 ```
 
 ### 4. Include DLLs in Distribution
@@ -588,7 +589,7 @@ cxxflags = [
 For deployment without Visual C++ redistributable:
 
 ```toml
-[windows]
+[platforms.windows.msvc]
 runtime_library = "MT"       # Static CRT
 ```
 

@@ -667,7 +667,7 @@ impl BuildContext {
     /// Get build options hash
     pub fn options_hash(&self) -> String {
         // Create a canonical string representation of build options
-        let options_str = format!(
+        let mut options_str = format!(
             "target={:?},arch={:?},link={:?},release={},jobs={:?},features={:?},cache={:?}",
             self.options.target,
             self.options.architectures,
@@ -677,6 +677,9 @@ impl BuildContext {
             self.options.features,
             self.options.cache
         );
+        if self.options.target == BuildTarget::Windows {
+            options_str.push_str(&format!(",msvc={:?}", self.config.windows_msvc()));
+        }
         incremental::BuildState::hash_options(&options_str)
     }
 
@@ -915,7 +918,9 @@ impl BuildContext {
     /// the persisted sidecar AND whose `lib/<platform>/` already has
     /// artifacts on disk.
     pub fn materialize_source_deps(&self, platform: &str) -> anyhow::Result<()> {
-        use crate::builder::materialize::{global_fingerprint_cache, materialize_source_deps_inner};
+        use crate::builder::materialize::{
+            global_fingerprint_cache, materialize_source_deps_with_msvc,
+        };
 
         let dep_hints: Vec<(String, Option<crate::config::Linkage>)> = self
             .config
@@ -939,16 +944,24 @@ impl BuildContext {
         let ccgo_bin =
             std::env::current_exe().context("failed to resolve current ccgo binary path")?;
 
-        materialize_source_deps_inner(
+        let msvc = if platform.eq_ignore_ascii_case("windows")
+            && self.options.toolchain != WindowsToolchain::Mingw
+            && toolchains::msvc::is_msvc_available()
+        {
+            Some(self.config.windows_msvc()?)
+        } else {
+            None
+        };
+        materialize_source_deps_with_msvc(
             &self.project_root,
             platform,
             &archs,
             self.options.release,
             &dep_hints,
-            ccgo_bin
-                .to_str()
-                .context("ccgo binary path is not UTF-8")?,
+            ccgo_bin.to_str().context("ccgo binary path is not UTF-8")?,
             &global_fingerprint_cache(),
+            msvc.as_ref(),
+            Some(self.options.toolchain.to_string().as_str()),
         )
     }
 

@@ -372,6 +372,27 @@ Windows-specific configuration.
 architectures = ["x86_64", "x86"]
 ```
 
+#### [platforms.windows.msvc]
+
+Native Windows MSVC builds default to v142 and the static CRT, including when this entire section is omitted.
+
+```toml
+[platforms.windows.msvc]
+toolset = "v142"
+runtime_library = "MT"
+```
+
+| Field | Type | Description | Default |
+|-------|------|-------------|---------|
+| `toolset` | string | MSVC toolset: `v141`, `v142`, `v143`, `v145` | `"v142"` |
+| `runtime_library` | string | CRT family: `MT` (static) or `MD` (dynamic); Debug automatically uses `MTd` or `MDd` | `"MT"` |
+
+VS 2019 or a newer Visual Studio with the v142 component installed can build with v142. Missing toolsets cause an error without falling back to another toolset. Changing the toolset or CRT selects a separate CMake build directory.
+
+Source dependencies inherit the consumer settings; explicitly conflicting dependency settings cause an error. Dependency fingerprints include the toolset, CRT, build mode, and requested architectures. MSVC SDK archives include `lib/windows/msvc.json`; prebuilt dependencies are checked for matching toolset, CRT, and build mode. Rebuild older packages that lack this metadata.
+
+These settings do not select a minimum Windows OS version or pin the Windows SDK. They apply to native MSVC only: Docker/xwin uses Clang and cannot satisfy this toolset contract, so MSVC builds fail there. MinGW does not apply these settings.
+
 #### [platforms.windows.build]
 
 | Field | Type | Description | Default |

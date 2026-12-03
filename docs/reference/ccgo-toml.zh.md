@@ -366,6 +366,27 @@ Windows 特定配置。
 architectures = ["x86_64", "x86"]
 ```
 
+#### [platforms.windows.msvc]
+
+原生 Windows MSVC 构建默认使用 v142 和静态 CRT；省略整个配置节时同样生效。
+
+```toml
+[platforms.windows.msvc]
+toolset = "v142"
+runtime_library = "MT"
+```
+
+| 字段 | 类型 | 描述 | 默认值 |
+|------|------|------|--------|
+| `toolset` | 字符串 | MSVC 工具集：`v141`、`v142`、`v143`、`v145` | `"v142"` |
+| `runtime_library` | 字符串 | CRT 类型：`MT`（静态）或 `MD`（动态）；Debug 自动使用 `MTd` 或 `MDd` | `"MT"` |
+
+v142 可由 VS 2019 或安装了 v142 组件的较新 Visual Studio 使用。缺少指定工具集会报错，不会回退到其他工具集。切换工具集或 CRT 会使用不同的 CMake 构建目录。
+
+源码依赖继承消费者的配置；依赖显式声明不同设置时会报错。依赖缓存区分工具集、CRT、构建模式和请求的架构。MSVC SDK 包包含 `lib/windows/msvc.json`，消费预编译依赖时检查工具集、CRT 和构建模式；旧包缺少该文件时需要重新构建。
+
+这些设置不指定最低 Windows 系统版本，也不固定 Windows SDK。仅适用于原生 MSVC：Docker/xwin 使用 Clang，无法满足该工具集约束，因此 MSVC 构建会报错；MinGW 不应用这些设置。
+
 #### [platforms.windows.build]
 
 | 字段 | 类型 | 描述 | 默认值 |

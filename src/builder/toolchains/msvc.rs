@@ -11,6 +11,23 @@ use anyhow::{bail, Result};
 
 use super::Toolchain;
 
+#[cfg(any(target_os = "windows", test))]
+fn installed_toolset(root: &std::path::Path, toolset: &str) -> bool {
+    std::fs::read_dir(root.join("VC/Tools/MSVC")).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let version = entry.file_name().to_string_lossy().to_string();
+            let matches = match toolset {
+                "v141" => version.starts_with("14.1"),
+                "v142" => version.starts_with("14.2"),
+                "v143" => version.starts_with("14.3") || version.starts_with("14.4"),
+                "v145" => version.starts_with("14.5"),
+                _ => false,
+            };
+            matches && entry.path().join("bin").is_dir()
+        })
+    })
+}
+
 /// MSVC toolchain for Windows builds
 pub struct MsvcToolchain {
     /// Visual Studio installation path
@@ -31,7 +48,7 @@ impl MsvcToolchain {
     pub fn detect() -> Result<Self> {
         #[cfg(target_os = "windows")]
         {
-            Self::detect_windows()
+            Self::detect_windows(None)
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -92,7 +109,7 @@ impl MsvcToolchain {
     }
 
     #[cfg(target_os = "windows")]
-    fn detect_windows() -> Result<Self> {
+    fn detect_windows(toolset: Option<&str>) -> Result<Self> {
         // Try to find vswhere
         let vswhere_paths = [
             r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe",
@@ -108,34 +125,37 @@ impl MsvcToolchain {
                 )
             })?;
 
-        // Run vswhere to find VS installation
+        // Read path and version from the same installation, and consider older
+        // installations when the newest one lacks the requested toolset.
         let output = Command::new(vswhere_path)
             .args([
-                "-latest",
+                "-all",
+                "-products",
+                "*",
                 "-requires",
                 "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-property",
-                "installationPath",
+                "-format",
+                "json",
+                "-utf8",
             ])
             .output()
             .map_err(|e| anyhow::anyhow!("Failed to run vswhere: {}", e))?;
-
-        let vs_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-
-        if vs_path.is_empty() {
-            bail!("No Visual Studio installation with C++ tools found");
-        }
-
-        let vs_path = PathBuf::from(&vs_path);
-
-        // Get VS version
-        let version_output = Command::new(vswhere_path)
-            .args(["-latest", "-property", "installationVersion"])
-            .output()
-            .map_err(|e| anyhow::anyhow!("Failed to get VS version: {}", e))?;
-
-        let version = String::from_utf8_lossy(&version_output.stdout)
-            .trim()
+        anyhow::ensure!(
+            output.status.success(),
+            "vswhere failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let installations: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
+        let installation = installations.iter().find(|item| {
+            let Some(path) = item["installationPath"].as_str() else { return false; };
+            toolset.map_or(true, |requested| installed_toolset(&PathBuf::from(path), requested))
+        }).ok_or_else(|| anyhow::anyhow!(
+            "No Visual Studio installation with {} found. Install the requested MSVC toolset using Visual Studio Installer.",
+            toolset.unwrap_or("C++ tools")))?;
+        let vs_path = PathBuf::from(installation["installationPath"].as_str().unwrap());
+        let version = installation["installationVersion"]
+            .as_str()
+            .unwrap_or("16")
             .to_string();
 
         // Get VC tools version
@@ -203,6 +223,7 @@ impl MsvcToolchain {
             .unwrap_or(16);
 
         match major {
+            18 => "Visual Studio 18 2026",
             17 => "Visual Studio 17 2022",
             16 => "Visual Studio 16 2019",
             15 => "Visual Studio 15 2017",
@@ -218,6 +239,24 @@ impl MsvcToolchain {
         let mut tc = Self::detect()?;
         tc.architecture = arch.to_string();
         Ok(tc)
+    }
+
+    pub fn detect_for_config(
+        arch: &str,
+        config: &crate::config::WindowsMsvcConfig,
+    ) -> Result<Self> {
+        config.validate()?;
+        #[cfg(target_os = "windows")]
+        {
+            let mut tc = Self::detect_windows(Some(&config.toolset))?;
+            tc.architecture = arch.to_string();
+            Ok(tc)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = arch;
+            bail!("MSVC toolset {} requires native Windows with Visual Studio. Docker/xwin uses Clang and cannot guarantee this toolset; use --toolchain mingw for cross-compilation.", config.toolset);
+        }
     }
 
     /// Get the target architecture string
@@ -260,7 +299,10 @@ impl Toolchain for MsvcToolchain {
 
         // Native Windows MSVC needs platform specification
         if !self.is_xwin() {
-            vars.push(("CMAKE_GENERATOR_PLATFORM".to_string(), self.cmake_generator_platform().to_string()));
+            vars.push((
+                "CMAKE_GENERATOR_PLATFORM".to_string(),
+                self.cmake_generator_platform().to_string(),
+            ));
         } else {
             // xwin environment uses a CMake toolchain file extracted to ~/.ccgo/cmake/
             // by the embedded cmake_templates system (same as ios/tvos/watchos toolchains)
@@ -276,10 +318,7 @@ impl Toolchain for MsvcToolchain {
             // Pass target arch so the toolchain file can select the correct
             // xwin SDK lib path (crt/lib/x86_64 vs crt/lib/aarch64) and
             // Clang target triple (x86_64-pc-windows-msvc vs aarch64-pc-windows-msvc).
-            vars.push((
-                "CCGO_XWIN_ARCH".to_string(),
-                self.architecture.clone(),
-            ));
+            vars.push(("CCGO_XWIN_ARCH".to_string(), self.architecture.clone()));
         }
 
         vars
@@ -326,4 +365,35 @@ impl Toolchain for MsvcToolchain {
 /// Check if MSVC is available
 pub fn is_msvc_available() -> bool {
     MsvcToolchain::detect().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_side_by_side_toolsets() {
+        let temp = tempfile::tempdir().unwrap();
+        for version in ["14.29.30133", "14.40.33807"] {
+            std::fs::create_dir_all(temp.path().join("VC/Tools/MSVC").join(version).join("bin"))
+                .unwrap();
+        }
+        assert!(installed_toolset(temp.path(), "v142"));
+        assert!(installed_toolset(temp.path(), "v143"));
+        assert!(!installed_toolset(temp.path(), "v141"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn xwin_cannot_claim_native_toolset() {
+        let result = MsvcToolchain::detect_for_config(
+            "x86_64",
+            &crate::config::WindowsMsvcConfig::default(),
+        );
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("requires native Windows"));
+    }
 }
