@@ -598,13 +598,13 @@ impl WindowsBuilder {
 
         for lib in &libs {
             let lib_name = lib.file_name().unwrap().to_str().unwrap();
-            // Archive path: lib/windows/{static|shared}/{arch}/{toolchain}/{lib_name}
+            // Group architectures by toolchain so consumers can copy one compiler's libraries.
             let dest = format!(
                 "lib/{}/{}/{}/{}/{}",
                 self.platform_name(),
                 link_type,
-                arch,
                 toolchain.name(),
+                arch,
                 lib_name
             );
             archive.add_file(lib, &dest)?;
@@ -1044,6 +1044,65 @@ mod metadata_tests {
     use super::*;
     use crate::commands::build::BuildTarget;
     use crate::config::CcgoConfig;
+
+    #[test]
+    fn sdk_groups_all_architectures_under_each_toolchain() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = ArchiveBuilder::new(
+            "probe",
+            "1.0.0",
+            "",
+            true,
+            "windows",
+            temp.path().join("sdk"),
+        )
+        .unwrap();
+        let builder = WindowsBuilder::new();
+        let mut expected = Vec::new();
+        for toolchain in [WindowsToolchain::MSVC, WindowsToolchain::MinGW] {
+            for arch in ["x86_64", "aarch64"] {
+                for link_type in ["static", "shared"] {
+                    let shared = link_type == "shared";
+                    let extension = if shared {
+                        "dll"
+                    } else if toolchain == WindowsToolchain::MSVC {
+                        "lib"
+                    } else {
+                        "a"
+                    };
+                    let build = temp
+                        .path()
+                        .join("build")
+                        .join(link_type)
+                        .join(arch)
+                        .join(toolchain.name());
+                    std::fs::create_dir_all(build.join("out")).unwrap();
+                    let name = format!("probe.{extension}");
+                    std::fs::write(build.join("out").join(&name), arch).unwrap();
+                    builder
+                        .add_libraries_to_archive(
+                            &archive, &build, link_type, arch, shared, toolchain,
+                        )
+                        .unwrap();
+                    expected.push(format!(
+                        "lib/windows/{link_type}/{}/{arch}/{name}",
+                        toolchain.name()
+                    ));
+                    assert!(!archive
+                        .staging_dir()
+                        .join(format!("lib/windows/{link_type}/{arch}"))
+                        .exists());
+                }
+            }
+        }
+        let sdk = archive
+            .create_sdk_archive(&["x86_64".into(), "aarch64".into()], "all")
+            .unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(sdk).unwrap()).unwrap();
+        for name in expected {
+            assert!(zip.by_name(&name).is_ok(), "Missing {name}");
+        }
+    }
 
     #[test]
     fn msvc_metadata_stays_inside_the_sdk_archive() {

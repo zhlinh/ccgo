@@ -495,8 +495,8 @@ fn stage_msvc_libraries(
                 let dest = root
                     .join("lib/windows")
                     .join(link_type)
-                    .join(arch.file_name())
-                    .join(family);
+                    .join(family)
+                    .join(arch.file_name());
                 std::fs::create_dir_all(&dest)?;
                 // Prefer ccgo's merged output; fall back to upstream install trees.
                 for extension in ["lib", "dll", "a"] {
@@ -626,7 +626,7 @@ echo library > ccgo_build/release/windows/static/x86_64/msvc-v143-MT/out/leaf.li
             .unwrap()
             .contains("--toolchain msvc"));
         assert!(dep
-            .join("lib/windows/static/x86_64/msvc/leaf.lib")
+            .join("lib/windows/static/msvc/x86_64/leaf.lib")
             .is_file());
         check_msvc_artifacts(&dep, &other, true).unwrap();
         std::fs::write(

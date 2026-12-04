@@ -1386,16 +1386,16 @@ fn windows_nuget_packages_static_and_shared_libraries() {
         &sdk,
         &[
             ("include/logcomm/logcomm.h", b"#pragma once\n"),
-            ("lib/windows/static/x86_64/msvc/logcomm.lib", b"static-x64"),
+            ("lib/windows/static/msvc/x86_64/logcomm.lib", b"static-x64"),
             (
-                "lib/windows/static/aarch64/msvc/logcomm.lib",
+                "lib/windows/static/msvc/aarch64/logcomm.lib",
                 b"static-arm64",
             ),
-            ("lib/windows/shared/x86_64/msvc/logcomm.dll", b"dll-x64"),
-            ("lib/windows/shared/x86_64/msvc/logcomm.lib", b"import-x64"),
-            ("lib/windows/shared/aarch64/msvc/logcomm.dll", b"dll-arm64"),
+            ("lib/windows/shared/msvc/x86_64/logcomm.dll", b"dll-x64"),
+            ("lib/windows/shared/msvc/x86_64/logcomm.lib", b"import-x64"),
+            ("lib/windows/shared/msvc/aarch64/logcomm.dll", b"dll-arm64"),
             (
-                "lib/windows/shared/aarch64/msvc/logcomm.lib",
+                "lib/windows/shared/msvc/aarch64/logcomm.lib",
                 b"import-arm64",
             ),
         ],
@@ -1465,8 +1465,8 @@ fn vcpkg_generates_a_prebuilt_sdk_port() {
         &package,
         &[
             ("include/logcomm/logcomm.h", b"#pragma once\n"),
-            ("lib/windows/static/x86_64/msvc/logcomm.lib", b"static"),
-            ("lib/windows/shared/x86_64/msvc/logcomm.dll", b"dll"),
+            ("lib/windows/static/msvc/x86_64/logcomm.lib", b"static"),
+            ("lib/windows/shared/msvc/x86_64/logcomm.dll", b"dll"),
             ("lib/linux/static/x86_64/liblogcomm.a", b"static"),
             ("lib/linux/shared/x86_64/liblogcomm.so", b"shared"),
             (
@@ -1499,6 +1499,8 @@ fn vcpkg_generates_a_prebuilt_sdk_port() {
     assert!(port.join("logcomm-1.0.0.zip").is_file());
     let install = fs::read_to_string(port.join("install.cmake")).unwrap();
     assert!(install.contains("VCPKG_TARGET_IS_WINDOWS"));
+    assert!(install.contains("lib/windows/${CCGO_LINKAGE}/${CCGO_TOOLCHAIN}/${CCGO_ARCH}"));
+    assert!(install.contains("lib/windows/${CCGO_LINKAGE}/${CCGO_ARCH}/${CCGO_TOOLCHAIN}"));
     assert!(install.contains("VCPKG_TARGET_IS_LINUX"));
     assert!(install.contains("VCPKG_TARGET_IS_OSX"));
     assert!(install.contains("VCPKG_LIBRARY_LINKAGE"));

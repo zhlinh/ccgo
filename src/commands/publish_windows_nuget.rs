@@ -225,8 +225,13 @@ fn collect_package_files(sdk_root: &Path, id: &str) -> Result<PackageFiles> {
             if parts.len() < 3 {
                 continue;
             }
-            let arch = nuget_arch(&parts[0].as_os_str().to_string_lossy())?;
-            let toolchain = parts[1].as_os_str().to_string_lossy();
+            let first = parts[0].as_os_str().to_string_lossy();
+            let second = parts[1].as_os_str().to_string_lossy();
+            let (arch, toolchain) = if matches!(first.as_ref(), "msvc" | "mingw") {
+                (nuget_arch(&second)?, first)
+            } else {
+                (nuget_arch(&first)?, second)
+            };
             let filename = parts[parts.len() - 1].as_os_str().to_string_lossy();
             let destination = format!("build/native/lib/{arch}/{toolchain}/{kind}/{filename}");
             let bytes = fs::read(entry.path())?;
@@ -600,4 +605,45 @@ fn push(path: &Path, source: &str, api_key: Option<&str>, verbose: bool) -> Resu
     }
     println!("Pushed {} to {}", path.display(), source);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_and_legacy_windows_layouts_produce_identical_nuget_paths() {
+        for compiler_first in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            for compiler in ["msvc", "mingw"] {
+                for (arch, nuget_arch) in [("x86_64", "x64"), ("aarch64", "arm64")] {
+                    let suffix = if compiler_first {
+                        format!("{compiler}/{arch}")
+                    } else {
+                        format!("{arch}/{compiler}")
+                    };
+                    for (kind, filename) in [("static", "probe.lib"), ("shared", "probe.dll")] {
+                        let path = temp
+                            .path()
+                            .join("lib/windows")
+                            .join(kind)
+                            .join(&suffix)
+                            .join(filename);
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        fs::write(path, b"library").unwrap();
+                    }
+                    let files = collect_package_files(temp.path(), "probe").unwrap();
+                    assert!(files.static_libs.iter().any(|(path, _)| path
+                        == &format!("build/native/lib/{nuget_arch}/{compiler}/static/probe.lib")));
+                    assert!(files.shared_libs.iter().any(|(path, _)| path
+                        == &format!("build/native/lib/{nuget_arch}/{compiler}/shared/probe.dll")));
+                    assert!(files
+                        .runtimes
+                        .iter()
+                        .any(|(path, _)| path
+                            == &format!("runtimes/win-{nuget_arch}/native/probe.dll")));
+                }
+            }
+        }
+    }
 }

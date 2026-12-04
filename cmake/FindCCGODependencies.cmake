@@ -103,6 +103,16 @@ function(ccgo_find_dependency_libraries DEP_NAME DEP_PATH PLATFORM ARCH LINK_TYP
         set(LIB_DIR "${LIB_DIR}/${LINK_TYPE}")
     endif()
 
+    # Current Windows SDKs group architectures under the compiler directory.
+    # Keep the compiler lookup after architecture selection for older SDKs.
+    if(PLATFORM STREQUAL "windows")
+        if(MSVC AND EXISTS "${LIB_DIR}/msvc")
+            set(LIB_DIR "${LIB_DIR}/msvc")
+        elseif(MINGW AND EXISTS "${LIB_DIR}/mingw")
+            set(LIB_DIR "${LIB_DIR}/mingw")
+        endif()
+    endif()
+
     # Add architecture subdirectory for platforms that use it
     if(ARCH AND EXISTS "${LIB_DIR}/${ARCH}")
         set(LIB_DIR "${LIB_DIR}/${ARCH}")

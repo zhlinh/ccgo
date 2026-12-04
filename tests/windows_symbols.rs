@@ -93,7 +93,7 @@ esac
     assert_eq!(
         zip_entry(
             &output.join(format!("{archive_name}.zip")),
-            "lib/windows/shared/x86_64/mingw/demo.dll"
+            "lib/windows/shared/mingw/x86_64/demo.dll"
         ),
         b"stripped"
     );

@@ -38,36 +38,8 @@ pub(super) fn publish(command: &PublishCommand, _verbose: bool) -> Result<()> {
     let output = project.join("target/release/vcpkg/ports").join(&port);
     fs::create_dir_all(&output)?;
 
-    let (portfile, copied_archive) = match command.registry {
-        RegistryType::Local => {
-            let filename = format!("{port}-{version}.zip");
-            let destination = output.join(&filename);
-            fs::copy(&archive, &destination).with_context(|| {
-                format!(
-                    "Failed to copy SDK package {} into the vcpkg port",
-                    archive.display()
-                )
-            })?;
-            (local_portfile(&filename), Some(destination))
-        }
-        RegistryType::Private => {
-            let template = command.archive_url_template.as_deref().context(
-                "Private vcpkg publishing requires --archive-url-template for the SDK package URL",
-            )?;
-            let url = template
-                .replace("{name}", &port)
-                .replace("{version}", &version);
-            let filename = format!("{port}-{version}.zip");
-            let checksum = sha512(&archive)?;
-            (remote_portfile(&url, &filename, &checksum), None)
-        }
-        RegistryType::Official => {
-            bail!(
-                "vcpkg has no binary upload endpoint and upstream rejects prebuilt-only ports; \
-                 use --registry local or private. Submit a source-based port PR to vcpkg separately"
-            )
-        }
-    };
+    let (portfile, copied_archive) =
+        generate_portfile(command, &archive, &output, &port, &version)?;
 
     fs::write(
         output.join("vcpkg.json"),
@@ -92,6 +64,45 @@ pub(super) fn publish(command: &PublishCommand, _verbose: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn generate_portfile(
+    command: &PublishCommand,
+    archive: &Path,
+    output: &Path,
+    port: &str,
+    version: &str,
+) -> Result<(String, Option<PathBuf>)> {
+    Ok(match command.registry {
+        RegistryType::Local => {
+            let filename = format!("{port}-{version}.zip");
+            let destination = output.join(&filename);
+            fs::copy(archive, &destination).with_context(|| {
+                format!(
+                    "Failed to copy SDK package {} into the vcpkg port",
+                    archive.display()
+                )
+            })?;
+            (local_portfile(&filename), Some(destination))
+        }
+        RegistryType::Private => {
+            let template = command.archive_url_template.as_deref().context(
+                "Private vcpkg publishing requires --archive-url-template for the SDK package URL",
+            )?;
+            let url = template
+                .replace("{name}", port)
+                .replace("{version}", version);
+            let filename = format!("{port}-{version}.zip");
+            let checksum = sha512(archive)?;
+            (remote_portfile(&url, &filename, &checksum), None)
+        }
+        RegistryType::Official => {
+            bail!(
+                "vcpkg has no binary upload endpoint and upstream rejects prebuilt-only ports; \
+                 use --registry local or private. Submit a source-based port PR to vcpkg separately"
+            )
+        }
+    })
 }
 
 fn find_package_zip(project: &Path, path: Option<&Path>, version: &str) -> Result<PathBuf> {
@@ -238,111 +249,7 @@ include("${{CMAKE_CURRENT_LIST_DIR}}/install.cmake")
 }
 
 fn install_cmake() -> String {
-    r#"set(CCGO_LINKAGE "shared")
-if(VCPKG_LIBRARY_LINKAGE STREQUAL "static")
-    set(CCGO_LINKAGE "static")
-endif()
-
-if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
-    set(CCGO_ARCH "x86_64")
-elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
-    set(CCGO_ARCH "aarch64")
-elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "x86")
-    set(CCGO_ARCH "x86")
-elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm")
-    set(CCGO_ARCH "arm")
-else()
-    message(FATAL_ERROR "ccgo: unsupported vcpkg architecture ${VCPKG_TARGET_ARCHITECTURE}")
-endif()
-
-file(INSTALL "${SOURCE_PATH}/include/" DESTINATION "${CURRENT_PACKAGES_DIR}/include")
-
-if(VCPKG_TARGET_IS_WINDOWS)
-    if(VCPKG_TARGET_IS_MINGW)
-        set(CCGO_TOOLCHAIN "mingw")
-    else()
-        set(CCGO_TOOLCHAIN "msvc")
-    endif()
-    set(CCGO_LIBDIR "${SOURCE_PATH}/lib/windows/${CCGO_LINKAGE}/${CCGO_ARCH}/${CCGO_TOOLCHAIN}")
-    file(GLOB CCGO_LIBS "${CCGO_LIBDIR}/*.lib" "${CCGO_LIBDIR}/*.a")
-    file(GLOB CCGO_DLLS "${CCGO_LIBDIR}/*.dll")
-    if(CCGO_LIBS)
-        file(INSTALL ${CCGO_LIBS} DESTINATION "${CURRENT_PACKAGES_DIR}/lib")
-        file(INSTALL ${CCGO_LIBS} DESTINATION "${CURRENT_PACKAGES_DIR}/debug/lib")
-    endif()
-    if(CCGO_DLLS)
-        file(INSTALL ${CCGO_DLLS} DESTINATION "${CURRENT_PACKAGES_DIR}/bin")
-        file(INSTALL ${CCGO_DLLS} DESTINATION "${CURRENT_PACKAGES_DIR}/debug/bin")
-    endif()
-elseif(VCPKG_TARGET_IS_LINUX)
-    set(CCGO_LIBDIR "${SOURCE_PATH}/lib/linux/${CCGO_LINKAGE}/${CCGO_ARCH}")
-    file(GLOB CCGO_LIBS "${CCGO_LIBDIR}/*.a" "${CCGO_LIBDIR}/*.so")
-    if(CCGO_LIBS)
-        file(INSTALL ${CCGO_LIBS} DESTINATION "${CURRENT_PACKAGES_DIR}/lib")
-        file(INSTALL ${CCGO_LIBS} DESTINATION "${CURRENT_PACKAGES_DIR}/debug/lib")
-    endif()
-elseif(VCPKG_TARGET_IS_OSX)
-    file(GLOB CCGO_XCFRAMEWORKS "${SOURCE_PATH}/lib/macos/${CCGO_LINKAGE}/*.xcframework")
-    foreach(CCGO_XCF IN LISTS CCGO_XCFRAMEWORKS)
-        file(GLOB_RECURSE CCGO_LIBS
-            "${CCGO_XCF}/macos-*${CCGO_ARCH}*/lib*.a"
-            "${CCGO_XCF}/macos-*${CCGO_ARCH}*/lib*.dylib"
-            "${CCGO_XCF}/macos-*/lib*.a"
-            "${CCGO_XCF}/macos-*/lib*.dylib")
-        if(CCGO_LIBS)
-            file(INSTALL ${CCGO_LIBS} DESTINATION "${CURRENT_PACKAGES_DIR}/lib")
-            file(INSTALL ${CCGO_LIBS} DESTINATION "${CURRENT_PACKAGES_DIR}/debug/lib")
-            break()
-        endif()
-    endforeach()
-elseif(VCPKG_TARGET_IS_IOS)
-    file(GLOB CCGO_XCFRAMEWORKS "${SOURCE_PATH}/lib/ios/${CCGO_LINKAGE}/*.xcframework")
-    foreach(CCGO_XCF IN LISTS CCGO_XCFRAMEWORKS)
-        if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x86_64")
-            set(CCGO_SLICE "*simulator*")
-        else()
-            set(CCGO_SLICE "ios-arm64")
-        endif()
-        file(GLOB_RECURSE CCGO_LIBS
-            "${CCGO_XCF}/${CCGO_SLICE}/lib*.a"
-            "${CCGO_XCF}/${CCGO_SLICE}/lib*.dylib")
-        if(CCGO_LIBS)
-            file(INSTALL ${CCGO_LIBS} DESTINATION "${CURRENT_PACKAGES_DIR}/lib")
-            file(INSTALL ${CCGO_LIBS} DESTINATION "${CURRENT_PACKAGES_DIR}/debug/lib")
-            break()
-        endif()
-    endforeach()
-elseif(VCPKG_TARGET_IS_ANDROID)
-    if(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
-        set(CCGO_ABI "arm64-v8a")
-    elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm")
-        set(CCGO_ABI "armeabi-v7a")
-    elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "x86")
-        set(CCGO_ABI "x86")
-    elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
-        set(CCGO_ABI "x86_64")
-    else()
-        message(FATAL_ERROR "ccgo: unsupported Android architecture ${VCPKG_TARGET_ARCHITECTURE}")
-    endif()
-    set(CCGO_LIBDIR "${SOURCE_PATH}/lib/android/${CCGO_LINKAGE}/${CCGO_ABI}")
-    file(GLOB CCGO_LIBS "${CCGO_LIBDIR}/*.a" "${CCGO_LIBDIR}/*.so")
-    if(CCGO_LIBS)
-        file(INSTALL ${CCGO_LIBS} DESTINATION "${CURRENT_PACKAGES_DIR}/lib")
-        file(INSTALL ${CCGO_LIBS} DESTINATION "${CURRENT_PACKAGES_DIR}/debug/lib")
-    endif()
-endif()
-
-file(GLOB CCGO_INSTALLED_LIBS "${CURRENT_PACKAGES_DIR}/lib/*")
-if(NOT CCGO_INSTALLED_LIBS)
-    message(FATAL_ERROR
-        "ccgo: no ${CCGO_LINKAGE} libraries found for triplet ${TARGET_TRIPLET}. "
-        "Rebuild the ccgo package with the matching platform and linkage.")
-endif()
-
-file(INSTALL "${CMAKE_CURRENT_LIST_DIR}/copyright"
-     DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}")
-"#
-    .to_string()
+    include_str!("publish_vcpkg_install.cmake").to_string()
 }
 
 fn copyright(package: &toml::Value) -> String {
@@ -362,4 +269,68 @@ fn copyright(package: &toml::Value) -> String {
         .and_then(toml::Value::as_str)
         .unwrap_or("MIT");
     format!("Copyright {authors}\nLicense: {license}\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_install_supports_current_and_legacy_layouts() {
+        for compiler_first in [true, false] {
+            for compiler in ["msvc", "mingw"] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path();
+                let suffix = if compiler_first {
+                    format!("{compiler}/x86_64")
+                } else {
+                    format!("x86_64/{compiler}")
+                };
+                let library = root.join("source/lib/windows/shared").join(suffix);
+                fs::create_dir_all(&library).unwrap();
+                fs::create_dir_all(root.join("source/include")).unwrap();
+                let filename = if compiler == "msvc" {
+                    "probe.lib"
+                } else {
+                    "libprobe.dll.a"
+                };
+                fs::write(library.join(filename), b"library").unwrap();
+                fs::write(library.join("probe.dll"), b"dll").unwrap();
+                fs::write(root.join("copyright"), "license").unwrap();
+                fs::write(root.join("install.cmake"), install_cmake()).unwrap();
+                let output = std::process::Command::new("cmake")
+                    .arg(format!("-DSOURCE_PATH={}/source", root.display()))
+                    .arg(format!("-DCURRENT_PACKAGES_DIR={}/package", root.display()))
+                    .arg("-DVCPKG_TARGET_IS_WINDOWS=ON")
+                    .arg(format!(
+                        "-DVCPKG_TARGET_IS_MINGW={}",
+                        if compiler == "mingw" { "ON" } else { "OFF" }
+                    ))
+                    .args([
+                        "-DVCPKG_TARGET_ARCHITECTURE=x64",
+                        "-DVCPKG_LIBRARY_LINKAGE=shared",
+                        "-DPORT=probe",
+                        "-DTARGET_TRIPLET=test-windows",
+                        "-P",
+                    ])
+                    .arg(root.join("install.cmake"))
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    fs::read(root.join("package/lib").join(filename)).unwrap(),
+                    b"library"
+                );
+                assert_eq!(
+                    fs::read(root.join("package/bin/probe.dll")).unwrap(),
+                    b"dll"
+                );
+            }
+        }
+    }
 }

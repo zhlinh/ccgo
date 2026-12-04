@@ -244,7 +244,7 @@ fn desktop_can_consume_a_windows_sdk_on_any_host_without_building_host_native_co
             r#"{"project":"demo","version":"1.2.3","platform":"windows"}"#,
         ),
         ("include/demo/demo.h", "void demo(void);"),
-        ("lib/windows/shared/x86_64/msvc/demo.dll", "windows-library"),
+        ("lib/windows/shared/msvc/x86_64/demo.dll", "windows-library"),
     ] {
         zip.start_file(name, opts).unwrap();
         zip.write_all(bytes.as_bytes()).unwrap();
@@ -260,7 +260,7 @@ for arg in "$@"; do
         -PccgoNativeSdkReceipt=*) receipt="${arg#*=}";;
     esac
 done
-test "$(cat "$sdk/lib/windows/shared/x86_64/msvc/demo.dll")" = windows-library
+test "$(cat "$sdk/lib/windows/shared/msvc/x86_64/demo.dll")" = windows-library
 printf ready > "$receipt"
 mkdir -p build/libs
 printf desktop-jar > build/libs/demo.jar

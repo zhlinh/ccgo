@@ -129,8 +129,8 @@ start cmake_build/windows/msvc/MyLib.sln
 target/release/windows/
 ├── MYLIB_WINDOWS_SDK-1.0.0.zip
 │   ├── lib/windows/
-│   │   ├── static/<arch>/<msvc|mingw>/
-│   │   └── shared/<arch>/<msvc|mingw>/
+│   │   ├── static/<msvc|mingw>/<arch>/
+│   │   └── shared/<msvc|mingw>/<arch>/
 │   ├── include/mylib/
 │   └── meta/windows/
 │       ├── build_info.json
