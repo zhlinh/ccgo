@@ -70,6 +70,205 @@ const TEMPLATE_COMPATIBILITY_EDITS: &[(&str, &[(&str, &str)])] = &[
 
 ];
 
+const WINDOWS_LEGACY_SECTION_0: &[&str] = &[
+    r#"    elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        set(${OUT_ARCH} "x64" PARENT_SCOPE)
+"#,
+    r#"    elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        if(CMAKE_GENERATOR_PLATFORM STREQUAL "ARM64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+            set(${OUT_ARCH} "aarch64" PARENT_SCOPE)
+        elseif(CMAKE_GENERATOR_PLATFORM STREQUAL "Win32")
+            set(${OUT_ARCH} "x86" PARENT_SCOPE)
+        else()
+            set(${OUT_ARCH} "x86_64" PARENT_SCOPE)
+        endif()
+"#,
+];
+
+const WINDOWS_LEGACY_SECTION_1: &[&str] = &[
+    r#"    # Determine library directory based on platform and architecture
+    set(LIB_DIR "${DEP_PATH}/lib/${PLATFORM}")
+
+    # Check for link type subdirectory (static or shared)
+    if(EXISTS "${LIB_DIR}/${LINK_TYPE}")
+        set(LIB_DIR "${LIB_DIR}/${LINK_TYPE}")
+    endif()
+
+    # Add architecture subdirectory for platforms that use it
+    if(ARCH AND EXISTS "${LIB_DIR}/${ARCH}")
+        set(LIB_DIR "${LIB_DIR}/${ARCH}")
+    endif()
+
+    if(NOT EXISTS "${LIB_DIR}")
+        message(WARNING "Library directory not found for ${DEP_NAME}: ${LIB_DIR}")
+        return()
+    endif()
+
+"#,
+    r#"    # Determine library directory based on platform and architecture
+    set(LIB_DIR "${DEP_PATH}/lib/${PLATFORM}")
+
+    # Check for link type subdirectory (static or shared)
+    if(EXISTS "${LIB_DIR}/${LINK_TYPE}")
+        set(LIB_DIR "${LIB_DIR}/${LINK_TYPE}")
+    endif()
+
+    # Add architecture subdirectory for platforms that use it
+    if(ARCH AND EXISTS "${LIB_DIR}/${ARCH}")
+        set(LIB_DIR "${LIB_DIR}/${ARCH}")
+    elseif(PLATFORM STREQUAL "windows" AND ARCH STREQUAL "x86_64" AND EXISTS "${LIB_DIR}/x64")
+        set(LIB_DIR "${LIB_DIR}/x64")
+    elseif(PLATFORM STREQUAL "windows" AND ARCH STREQUAL "aarch64" AND EXISTS "${LIB_DIR}/arm64")
+        set(LIB_DIR "${LIB_DIR}/arm64")
+    endif()
+
+    if(PLATFORM STREQUAL "windows")
+        if(MSVC AND EXISTS "${LIB_DIR}/msvc")
+            set(LIB_DIR "${LIB_DIR}/msvc")
+        elseif(MINGW AND EXISTS "${LIB_DIR}/mingw")
+            set(LIB_DIR "${LIB_DIR}/mingw")
+        endif()
+    endif()
+
+    if(NOT EXISTS "${LIB_DIR}")
+        message(WARNING "Library directory not found for ${DEP_NAME}: ${LIB_DIR}")
+        return()
+    endif()
+
+"#,
+    r#"    # Determine library directory based on platform and architecture
+    set(LIB_DIR "${DEP_PATH}/lib/${PLATFORM}")
+
+    # Check for link type subdirectory (static or shared)
+    if(EXISTS "${LIB_DIR}/${LINK_TYPE}")
+        set(LIB_DIR "${LIB_DIR}/${LINK_TYPE}")
+    endif()
+
+    # Current Windows SDKs group architectures under the compiler directory.
+    # Keep the compiler lookup after architecture selection for older SDKs.
+    if(PLATFORM STREQUAL "windows")
+        if(MSVC AND EXISTS "${LIB_DIR}/msvc")
+            set(LIB_DIR "${LIB_DIR}/msvc")
+        elseif(MINGW AND EXISTS "${LIB_DIR}/mingw")
+            set(LIB_DIR "${LIB_DIR}/mingw")
+        endif()
+    endif()
+
+    # Add architecture subdirectory for platforms that use it
+    if(ARCH AND EXISTS "${LIB_DIR}/${ARCH}")
+        set(LIB_DIR "${LIB_DIR}/${ARCH}")
+    elseif(PLATFORM STREQUAL "windows" AND ARCH STREQUAL "x86_64" AND EXISTS "${LIB_DIR}/x64")
+        set(LIB_DIR "${LIB_DIR}/x64")
+    elseif(PLATFORM STREQUAL "windows" AND ARCH STREQUAL "aarch64" AND EXISTS "${LIB_DIR}/arm64")
+        set(LIB_DIR "${LIB_DIR}/arm64")
+    endif()
+
+    if(PLATFORM STREQUAL "windows")
+        if(MSVC AND EXISTS "${LIB_DIR}/msvc")
+            set(LIB_DIR "${LIB_DIR}/msvc")
+        elseif(MINGW AND EXISTS "${LIB_DIR}/mingw")
+            set(LIB_DIR "${LIB_DIR}/mingw")
+        endif()
+    endif()
+
+    if(NOT EXISTS "${LIB_DIR}")
+        message(WARNING "Library directory not found for ${DEP_NAME}: ${LIB_DIR}")
+        return()
+    endif()
+
+"#,
+];
+
+const WINDOWS_LEGACY_SECTION_2: &[&str] = &[
+    r#"    elseif(PLATFORM STREQUAL "windows")
+        if(LINK_TYPE STREQUAL "static")
+            file(GLOB LIB_FILES "${LIB_DIR}/*.lib")
+        else()
+            file(GLOB LIB_FILES "${LIB_DIR}/*.dll" "${LIB_DIR}/*.lib")
+        endif()
+"#,
+    r#"    elseif(PLATFORM STREQUAL "windows")
+        if(MINGW AND LINK_TYPE STREQUAL "static")
+            file(GLOB LIB_FILES "${LIB_DIR}/*.a")
+        elseif(MINGW)
+            file(GLOB LIB_FILES "${LIB_DIR}/*.dll" "${LIB_DIR}/*.dll.a")
+        elseif(LINK_TYPE STREQUAL "static")
+            file(GLOB LIB_FILES "${LIB_DIR}/*.lib")
+        else()
+            file(GLOB LIB_FILES "${LIB_DIR}/*.dll" "${LIB_DIR}/*.lib")
+        endif()
+"#,
+];
+
+fn template_section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    let offset = source.find(start).expect("built-in CMake section start");
+    let tail = &source[offset..];
+    &tail[..tail.find(end).expect("built-in CMake section end")]
+}
+
+fn migrate_windows_dependencies(content: &str) -> String {
+    let mut updated = content.to_string();
+    let sections = [
+        (
+            WINDOWS_LEGACY_SECTION_0,
+            template_section(
+                &FIND_CCGO_DEPENDENCIES[FIND_CCGO_DEPENDENCIES
+                    .find("function(ccgo_detect_architecture ")
+                    .unwrap()..],
+                "    elseif(CMAKE_SYSTEM_NAME STREQUAL \"Windows\")\n",
+                "    elseif(OHOS)",
+            ),
+        ),
+        (
+            WINDOWS_LEGACY_SECTION_1,
+            template_section(
+                FIND_CCGO_DEPENDENCIES,
+                "    # Determine library directory based on platform and architecture\n",
+                "    # Find libraries based on platform",
+            ),
+        ),
+        (
+            WINDOWS_LEGACY_SECTION_2,
+            template_section(
+                FIND_CCGO_DEPENDENCIES,
+                "    elseif(PLATFORM STREQUAL \"windows\")\n",
+                "    elseif(PLATFORM STREQUAL \"linux\")",
+            ),
+        ),
+    ];
+    for (legacy, current) in sections {
+        for old in legacy {
+            updated = updated.replace(old, current);
+        }
+    }
+    for name in [
+        "ccgo_find_windows_libraries",
+        "ccgo_detect_windows_architecture",
+    ] {
+        let marker = format!("function({name} ");
+        if !updated.contains(&marker) {
+            let function = template_section(FIND_CCGO_DEPENDENCIES, &marker, "\nendfunction()");
+            updated.push_str(&format!("\n{function}\nendfunction()\n"));
+        }
+    }
+    let initialize = "    set(LIBRARIES \"\")\n    set(RUNTIME_FILES \"\")";
+    if !updated.contains(initialize) {
+        updated = updated.replace("    set(LIBRARIES \"\")", initialize);
+    }
+    // DLL locations are kept separate from the import libraries passed to the linker.
+    let export = "        set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_RUNTIME_FILES ${RUNTIME_FILES} PARENT_SCOPE)";
+    if !updated.contains(export) {
+        let shared = "        set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES ${LIBRARIES} PARENT_SCOPE)";
+        updated = updated.replace(shared, &format!("{shared}\n{export}"));
+    }
+    let export = "                    set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_RUNTIME_FILES ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_RUNTIME_FILES} PARENT_SCOPE)";
+    if !updated.contains(export) {
+        let shared = "                    set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES} PARENT_SCOPE)";
+        updated = updated.replace(shared, &format!("{shared}\n{export}"));
+    }
+    updated
+}
+
 fn migrate_cached_templates(cmake_dir: &Path) -> Result<()> {
     for (name, edits) in TEMPLATE_COMPATIBILITY_EDITS {
         let path = cmake_dir.join(name);
@@ -82,6 +281,9 @@ fn migrate_cached_templates(cmake_dir: &Path) -> Result<()> {
             if !content.contains(new) {
                 content = content.replace(old, new);
             }
+        }
+        if *name == "FindCCGODependencies.cmake" {
+            content = migrate_windows_dependencies(&content);
         }
         if original.contains("\r\n") {
             content = content.replace("\n", "\r\n");
@@ -263,6 +465,90 @@ pub fn clean_cmake_dir() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_windows_architecture_and_dll_lookup_are_upgraded() {
+        for version in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let current = FIND_CCGO_DEPENDENCIES;
+            let arch = template_section(
+                &current[current.find("function(ccgo_detect_architecture ").unwrap()..],
+                "    elseif(CMAKE_SYSTEM_NAME STREQUAL \"Windows\")\n",
+                "    elseif(OHOS)",
+            );
+            let directories = template_section(
+                current,
+                "    # Determine library directory based on platform and architecture\n",
+                "    # Find libraries based on platform",
+            );
+            let libraries = template_section(
+                current,
+                "    elseif(PLATFORM STREQUAL \"windows\")\n",
+                "    elseif(PLATFORM STREQUAL \"linux\")",
+            );
+            let mut legacy = current.to_string();
+            for (section, old) in [
+                (arch, WINDOWS_LEGACY_SECTION_0),
+                (directories, WINDOWS_LEGACY_SECTION_1),
+                (libraries, WINDOWS_LEGACY_SECTION_2),
+            ] {
+                legacy = legacy.replace(section, old[version.min(old.len() - 1)]);
+            }
+            for name in [
+                "ccgo_find_windows_libraries",
+                "ccgo_detect_windows_architecture",
+            ] {
+                let function =
+                    template_section(current, &format!("function({name} "), "\nendfunction()");
+                legacy = legacy.replace(&format!("{function}\nendfunction()"), "");
+            }
+            legacy.push_str("\n# local Windows customization\n");
+            if version == 1 {
+                legacy = legacy.replace('\n', "\r\n");
+            }
+            let path = dir.path().join("FindCCGODependencies.cmake");
+            fs::write(&path, legacy).unwrap();
+            migrate_cached_templates(dir.path()).unwrap();
+            let migrated = fs::read_to_string(&path).unwrap();
+            assert!(migrated.contains("# local Windows customization"));
+            migrate_cached_templates(dir.path()).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), migrated);
+            fs::write(dir.path().join("CMakeLists.txt"), r#"
+cmake_minimum_required(VERSION 3.15)
+project(cached_windows_probe NONE)
+include("${CMAKE_SOURCE_DIR}/FindCCGODependencies.cmake")
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR AMD64)
+set(CMAKE_GENERATOR_PLATFORM Win32)
+set(MSVC TRUE)
+ccgo_detect_architecture(arch)
+set(CMAKE_GENERATOR_PLATFORM "")
+if(NOT arch STREQUAL "x86")
+    message(FATAL_ERROR "Cached template still uses host architecture: ${arch}")
+endif()
+set(lib_dir "${CMAKE_BINARY_DIR}/dep/lib/windows/shared/msvc/x86")
+file(WRITE "${lib_dir}/probe.dll" "runtime")
+file(WRITE "${lib_dir}/probe.lib" "import")
+ccgo_find_dependency_libraries(probe "${CMAKE_BINARY_DIR}/dep" windows "${arch}" shared)
+if(NOT CCGO_DEPENDENCY_PROBE_SHARED_LIBRARIES STREQUAL "${lib_dir}/probe.lib")
+    message(FATAL_ERROR "Cached template still passes DLL to linker: ${CCGO_DEPENDENCY_PROBE_SHARED_LIBRARIES}")
+endif()
+"#).unwrap();
+            let output = std::process::Command::new("cmake")
+                .arg("-S")
+                .arg(dir.path())
+                .arg("-B")
+                .arg(dir.path().join("build"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     #[test]
     fn cached_registry_test_links_are_migrated_idempotently() {

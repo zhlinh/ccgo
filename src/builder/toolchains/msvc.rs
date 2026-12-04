@@ -268,6 +268,8 @@ impl MsvcToolchain {
     fn cmake_generator_platform(&self) -> &str {
         match self.architecture.as_str() {
             "aarch64" | "arm64" => "ARM64",
+            "x86" | "i686" | "i386" => "Win32",
+            "arm" | "armv7" => "ARM",
             _ => "x64",
         }
     }
@@ -370,6 +372,25 @@ pub fn is_msvc_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generator_platform_matches_the_requested_architecture() {
+        let mut toolchain = MsvcToolchain {
+            vs_path: PathBuf::new(),
+            version: "17.0".into(),
+            vc_tools_version: "14.29.30133".into(),
+            architecture: String::new(),
+        };
+        for (arch, platform) in [
+            ("x86", "Win32"),
+            ("i686", "Win32"),
+            ("x86_64", "x64"),
+            ("aarch64", "ARM64"),
+        ] {
+            toolchain.architecture = arch.into();
+            assert_eq!(toolchain.cmake_generator_platform(), platform);
+        }
+    }
 
     #[test]
     fn detects_side_by_side_toolsets() {

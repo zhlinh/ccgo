@@ -327,7 +327,26 @@ impl WindowsBuilder {
             .user_cpp_flags(user.cpp_flags)
             .user_cmake_files(ctx.cmake_user_files("windows"));
 
-        Ok(cmake)
+        Self::apply_dependency_linkages(cmake, ctx, build_shared)
+    }
+
+    fn apply_dependency_linkages(
+        cmake: CMakeConfig,
+        ctx: &BuildContext,
+        build_shared: bool,
+    ) -> Result<CMakeConfig> {
+        let consumer = if build_shared {
+            LinkType::Shared
+        } else {
+            LinkType::Static
+        };
+        let linkages = ctx.resolved_dep_linkages("windows", consumer)?;
+        let value = linkages
+            .iter()
+            .map(|(name, linkage)| format!("{name}={linkage}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        Ok(cmake.variable("CCGO_DEPENDENCY_LINKAGES", value))
     }
 
     /// Build for a specific link type with MinGW for a target architecture
@@ -352,6 +371,7 @@ impl WindowsBuilder {
             .install_prefix(install_dir.clone());
 
         cmake = Self::apply_common_cmake_options(cmake, ctx, build_shared)?;
+        cmake = cmake.variable("CCGO_TARGET_ARCH", arch);
 
         for (name, value) in cmake_vars {
             cmake = cmake.variable(&name, &value);
@@ -415,6 +435,7 @@ impl WindowsBuilder {
             .variable("CMAKE_MSVC_RUNTIME_LIBRARY", config.cmake_runtime());
 
         cmake = Self::apply_common_cmake_options(cmake, ctx, build_shared)?;
+        cmake = cmake.variable("CCGO_TARGET_ARCH", arch);
 
         cmake.configure_build_install()?;
 

@@ -33,9 +33,13 @@ fn check_windows_packaging(variant: Option<&str>) {
     fs::create_dir(&bin).unwrap();
     fs::write(
         root.join("CCGO.toml"),
-        "[package]\nname='demo'\nversion='1.2.3'\n",
+        "[package]\nname='demo'\nversion='1.2.3'\n[[dependencies]]\nname='dep'\nversion='1.0.0'\nlinkage='shared-external'\n",
     )
     .unwrap();
+    let dep = root.join(".ccgo/deps/dep/lib/windows/shared/mingw/x86_64");
+    fs::create_dir_all(&dep).unwrap();
+    fs::write(dep.join("dep.dll"), b"dependency runtime").unwrap();
+    fs::write(dep.join("libdep.dll.a"), b"dependency import").unwrap();
     fs::write(root.join("CMakeLists.txt"), "# fake build\n").unwrap();
     for compiler in ["gcc", "g++"] {
         tool(
@@ -79,6 +83,7 @@ esac
             "--build-as",
             "shared",
             "--release",
+            "--no-fetch",
         ]);
     if let Some(variant) = variant {
         command.args(["--variant", variant]);
@@ -87,6 +92,9 @@ esac
     assert!(fs::read_to_string(root.join("cmake-args"))
         .unwrap()
         .contains("-DCMAKE_BUILD_TYPE=RelWithDebInfo"));
+    let arguments = fs::read_to_string(root.join("cmake-args")).unwrap();
+    assert!(arguments.contains("-DCCGO_TARGET_ARCH=x86_64"));
+    assert!(arguments.contains("-DCCGO_DEPENDENCY_LINKAGES=dep=shared-external"));
     let output = root.join("target/release/windows");
     let variant_tail = variant.map(|v| format!("-{v}")).unwrap_or_default();
     let archive_name = format!("DEMO_WINDOWS_SDK-1.2.3{variant_tail}");

@@ -48,6 +48,10 @@ pub(super) fn publish(command: &PublishCommand, verbose: bool) -> Result<()> {
     };
     validate_nupkg(&nupkg)?;
 
+    publish_package(command, &nupkg, verbose)
+}
+
+fn publish_package(command: &PublishCommand, nupkg: &Path, verbose: bool) -> Result<()> {
     match command.registry {
         RegistryType::Local => {
             println!("NuGet package created: {}", nupkg.display());
@@ -56,7 +60,7 @@ pub(super) fn publish(command: &PublishCommand, verbose: bool) -> Result<()> {
         RegistryType::Official => {
             let key = std::env::var("NUGET_API_KEY")
                 .context("Publishing to nuget.org requires NUGET_API_KEY")?;
-            push(&nupkg, NUGET_OFFICIAL, Some(&key), verbose)
+            push(nupkg, NUGET_OFFICIAL, Some(&key), verbose)
         }
         RegistryType::Private => {
             let source = command
@@ -64,7 +68,7 @@ pub(super) fn publish(command: &PublishCommand, verbose: bool) -> Result<()> {
                 .as_deref()
                 .context("Private NuGet publishing requires --remote <feed-url>")?;
             let key = std::env::var("NUGET_API_KEY").ok();
-            push(&nupkg, source, key.as_deref(), verbose)
+            push(nupkg, source, key.as_deref(), verbose)
         }
     }
 }
@@ -187,26 +191,33 @@ struct PackageFiles {
     runtimes: Vec<(String, Vec<u8>)>,
 }
 
-fn collect_package_files(sdk_root: &Path, id: &str) -> Result<PackageFiles> {
-    let mut files = PackageFiles::default();
+fn collect_headers(include_root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut include = Vec::new();
 
-    let include_root = sdk_root.join("include");
     if include_root.is_dir() {
-        for entry in WalkDir::new(&include_root).into_iter().flatten() {
+        for entry in WalkDir::new(include_root).into_iter().flatten() {
             if !entry.file_type().is_file() {
                 continue;
             }
             let relative = entry
                 .path()
-                .strip_prefix(&include_root)?
+                .strip_prefix(include_root)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            files.include.push((
+            include.push((
                 format!("build/native/include/{relative}"),
                 fs::read(entry.path())?,
             ));
         }
     }
+    Ok(include)
+}
+
+fn collect_package_files(sdk_root: &Path, id: &str) -> Result<PackageFiles> {
+    let mut files = PackageFiles {
+        include: collect_headers(&sdk_root.join("include"))?,
+        ..Default::default()
+    };
 
     for (kind, target) in [
         ("static", &mut files.static_libs),
@@ -272,16 +283,13 @@ fn build_nupkg(sdk_zip: &Path, id: &str, version: &str, package: &toml::Value) -
         &format!("{id}.nuspec"),
         nuspec.as_bytes(),
     )?;
-    for (name, bytes) in &files.include {
-        add(&mut archive, &options, name, bytes)?;
-    }
-    for (name, bytes) in &files.static_libs {
-        add(&mut archive, &options, name, bytes)?;
-    }
-    for (name, bytes) in &files.shared_libs {
-        add(&mut archive, &options, name, bytes)?;
-    }
-    for (name, bytes) in &files.runtimes {
+    for (name, bytes) in files
+        .include
+        .iter()
+        .chain(&files.static_libs)
+        .chain(&files.shared_libs)
+        .chain(&files.runtimes)
+    {
         add(&mut archive, &options, name, bytes)?;
     }
 

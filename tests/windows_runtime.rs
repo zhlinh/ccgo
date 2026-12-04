@@ -139,3 +139,141 @@ endforeach()
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+fn configure_windows_probe(source: &str) -> std::process::Output {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("CMakeLists.txt"), source).unwrap();
+    Command::new("cmake")
+        .arg("-S")
+        .arg(temp.path())
+        .arg("-B")
+        .arg(temp.path().join("build"))
+        .arg(format!(
+            "-DCCGO_CMAKE_DIR={}/cmake",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn windows_target_architecture_takes_precedence_over_the_host() {
+    let output = configure_windows_probe(
+        r#"
+cmake_minimum_required(VERSION 3.15)
+project(architecture_probe NONE)
+include("${CCGO_CMAKE_DIR}/FindCCGODependencies.cmake")
+set(CMAKE_SYSTEM_NAME Windows)
+function(check expected)
+    ccgo_detect_architecture(actual)
+    if(NOT actual STREQUAL expected)
+        message(FATAL_ERROR "Expected ${expected}, got ${actual}")
+    endif()
+endfunction()
+set(CMAKE_SYSTEM_PROCESSOR AMD64)
+set(CMAKE_GENERATOR_PLATFORM Win32)
+check(x86)
+set(CMAKE_GENERATOR_PLATFORM ARM64)
+check(aarch64)
+set(CMAKE_SYSTEM_PROCESSOR ARM64)
+set(CMAKE_GENERATOR_PLATFORM "x64,version=10.0")
+check(x86_64)
+set(CMAKE_GENERATOR_PLATFORM "")
+set(CMAKE_VS_PLATFORM_NAME Win32)
+check(x86)
+set(CMAKE_VS_PLATFORM_NAME "")
+set(CMAKE_CXX_COMPILER_ARCHITECTURE_ID X86)
+check(x86)
+set(CMAKE_CXX_COMPILER_ARCHITECTURE_ID "")
+set(CMAKE_CXX_COMPILER_TARGET i686-w64-windows-gnu)
+check(x86)
+set(CMAKE_CXX_COMPILER_TARGET aarch64-pc-windows-msvc)
+check(aarch64)
+set(CCGO_TARGET_ARCH x86_64)
+check(x86_64)
+set(CCGO_TARGET_ARCH "")
+set(CMAKE_CXX_COMPILER_TARGET "")
+set(CMAKE_SYSTEM_PROCESSOR i686)
+check(x86)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+check(aarch64)
+"#,
+    );
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn windows_shared_dependencies_link_import_libraries_and_keep_dlls_separate() {
+    let output = configure_windows_probe(
+        r#"
+cmake_minimum_required(VERSION 3.15)
+project(shared_probe LANGUAGES CXX)
+include("${CCGO_CMAKE_DIR}/FindCCGODependencies.cmake")
+file(WRITE "${CMAKE_BINARY_DIR}/probe.cpp" "int probe() { return 0; }\n")
+foreach(layout current legacy)
+    foreach(compiler msvc mingw)
+        set(MSVC FALSE)
+        set(MINGW FALSE)
+        if(compiler STREQUAL "msvc")
+            set(MSVC TRUE)
+            set(import_name probe.lib)
+        else()
+            set(MINGW TRUE)
+            set(import_name libprobe.dll.a)
+        endif()
+        foreach(arch x86 x86_64 aarch64)
+            set(dep "${CMAKE_BINARY_DIR}/${layout}")
+            if(layout STREQUAL "current")
+                set(lib_dir "${dep}/lib/windows/shared/${compiler}/${arch}")
+            else()
+                set(lib_dir "${dep}/lib/windows/shared/${arch}/${compiler}")
+            endif()
+            file(WRITE "${lib_dir}/probe.dll" "runtime")
+            file(WRITE "${lib_dir}/${import_name}" "import")
+            ccgo_find_dependency_libraries(probe "${dep}" windows "${arch}" shared)
+            if(NOT CCGO_DEPENDENCY_PROBE_SHARED_LIBRARIES STREQUAL "${lib_dir}/${import_name}")
+                message(FATAL_ERROR "Wrong import library: ${CCGO_DEPENDENCY_PROBE_SHARED_LIBRARIES}")
+            endif()
+            if(NOT CCGO_DEPENDENCY_PROBE_RUNTIME_FILES STREQUAL "${lib_dir}/probe.dll")
+                message(FATAL_ERROR "Wrong runtime: ${CCGO_DEPENDENCY_PROBE_RUNTIME_FILES}")
+            endif()
+            set(target "consumer_${layout}_${compiler}_${arch}")
+            add_library(${target} STATIC "${CMAKE_BINARY_DIR}/probe.cpp")
+            ccgo_link_dependency(${target} probe)
+            get_target_property(links ${target} LINK_LIBRARIES)
+            if(NOT links STREQUAL "${lib_dir}/${import_name}")
+                message(FATAL_ERROR "DLL passed to linker: ${links}")
+            endif()
+        endforeach()
+    endforeach()
+endforeach()
+"#,
+    );
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn windows_dll_without_an_import_library_reports_the_missing_file() {
+    let output = configure_windows_probe(
+        r#"
+cmake_minimum_required(VERSION 3.15)
+project(missing_import NONE)
+include("${CCGO_CMAKE_DIR}/FindCCGODependencies.cmake")
+set(MSVC TRUE)
+file(WRITE "${CMAKE_BINARY_DIR}/dep/lib/windows/shared/msvc/x86/probe.dll" "runtime")
+ccgo_find_dependency_libraries(probe "${CMAKE_BINARY_DIR}/dep" windows x86 shared)
+"#,
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no import library"));
+}
