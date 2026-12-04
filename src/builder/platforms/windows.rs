@@ -898,9 +898,8 @@ impl WindowsBuilder {
 
     fn add_msvc_metadata(ctx: &BuildContext, archive: &ArchiveBuilder, has_msvc: bool) -> Result<()> {
         if has_msvc {
-            let metadata = crate::builder::materialize::write_msvc_artifacts(
-                &ctx.output_dir, &ctx.config.windows_msvc()?, ctx.options.release)?;
-            archive.add_file(&metadata, "lib/windows/msvc.json")?;
+            crate::builder::materialize::write_msvc_artifacts(
+                archive.staging_dir(), &ctx.config.windows_msvc()?, ctx.options.release)?;
         }
 
         Ok(())
@@ -1037,5 +1036,50 @@ impl PlatformBuilder for WindowsBuilder {
 impl Default for WindowsBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use crate::commands::build::BuildTarget;
+    use crate::config::CcgoConfig;
+
+    #[test]
+    fn msvc_metadata_stays_inside_the_sdk_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = CcgoConfig::parse("[package]\nname='probe'\nversion='1.0.0'\n").unwrap();
+        let ctx = BuildContext::new(
+            temp.path().to_path_buf(),
+            config,
+            BuildOptions {
+                target: BuildTarget::Windows,
+                ..Default::default()
+            },
+        );
+        let archive = ArchiveBuilder::new(
+            "probe",
+            "1.0.0",
+            "",
+            true,
+            "windows",
+            ctx.output_dir.clone(),
+        )
+        .unwrap();
+        WindowsBuilder::add_msvc_metadata(&ctx, &archive, false).unwrap();
+        assert!(!archive.staging_dir().join("lib").exists());
+        WindowsBuilder::add_msvc_metadata(&ctx, &archive, true).unwrap();
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(archive.staging_dir().join("lib/windows/msvc.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metadata["toolset"], "v142");
+        assert_eq!(metadata["runtime_library"], "MT");
+        let sdk = archive
+            .create_sdk_archive(&["x86_64".into()], "static")
+            .unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(sdk).unwrap()).unwrap();
+        assert!(zip.by_name("lib/windows/msvc.json").is_ok());
+        assert!(!ctx.output_dir.join("lib").exists());
     }
 }
