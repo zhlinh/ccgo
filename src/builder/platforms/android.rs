@@ -24,39 +24,72 @@ use crate::commands::build::LinkType;
 
 /// A single budget covers every concurrently running ABI build.
 struct AbiBuildSchedule {
+    total_jobs: usize,
     workers: usize,
-    jobs_per_build: usize,
     configure_lock: Mutex<()>,
 }
 
 impl AbiBuildSchedule {
+    /// `requested_workers == 0` selects the number of ABI workers automatically.
     fn new(total_jobs: usize, requested_workers: usize, abi_count: usize) -> Result<Self> {
-        if total_jobs == 0 || requested_workers == 0 {
-            bail!("jobs and abi-jobs must be positive");
+        if total_jobs == 0 {
+            bail!("jobs must be positive");
         }
-        let workers = requested_workers.min(total_jobs).min(abi_count.max(1));
+        let abi_count = abi_count.max(1);
+        let workers = if requested_workers == 0 {
+            abi_count.min(total_jobs)
+        } else {
+            requested_workers.min(total_jobs).min(abi_count)
+        };
         Ok(Self {
+            total_jobs,
             workers,
-            jobs_per_build: total_jobs / workers,
             configure_lock: Mutex::new(()),
         })
     }
 
+    /// Split the whole job budget across a wave of `len` concurrent ABI builds.
+    /// Spreading the remainder keeps cores busy instead of leaving them idle.
+    fn wave_split(&self, len: usize) -> (usize, usize) {
+        (self.total_jobs / len, self.total_jobs % len)
+    }
+
+    /// Run ABIs in waves of at most `workers`. ABIs that do not fit in a full
+    /// wave run afterwards with the whole budget, so a lone tail build uses
+    /// every core.
     fn run<T: Send>(
         &self,
         abis: &[AndroidAbi],
-        build: impl Fn(AndroidAbi) -> Result<T> + Sync,
+        build: impl Fn(AndroidAbi, usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
-        if self.workers == 1 {
-            return abis.iter().map(|abi| build(*abi)).collect();
+        let mut results = Vec::with_capacity(abis.len());
+        let mut start = 0;
+        while start < abis.len() {
+            let end = (start + self.workers).min(abis.len());
+            let wave = &abis[start..end];
+            let (base_jobs, extra_jobs) = self.wave_split(wave.len());
+            let wave_results: Vec<Result<T>> = if wave.len() == 1 {
+                vec![build(wave[0], base_jobs)]
+            } else {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(wave.len())
+                    .build()
+                    .context("Failed to create Android ABI build workers")?;
+                pool.install(|| {
+                    wave
+                        .par_iter()
+                        .enumerate()
+                        .map(|(index, abi)| {
+                            build(*abi, base_jobs + usize::from(index < extra_jobs))
+                        })
+                        .collect()
+                })
+            };
+            // Keep going through later waves so every ABI still runs before the
+            // first error is reported.
+            results.extend(wave_results);
+            start = end;
         }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(self.workers)
-            .build()
-            .context("Failed to create Android ABI build workers")?;
-        // Join all workers before returning an error or starting packaging.
-        let results: Vec<Result<T>> =
-            pool.install(|| abis.par_iter().map(|abi| build(*abi)).collect());
         results.into_iter().collect()
     }
 }
@@ -147,6 +180,7 @@ impl AndroidBuilder {
     }
 
     /// Build for a single ABI
+    #[allow(clippy::too_many_arguments)]
     fn build_abi(
         &self,
         ctx: &BuildContext,
@@ -155,6 +189,7 @@ impl AndroidBuilder {
         link_type: &str,
         api_level: u32,
         schedule: &AbiBuildSchedule,
+        jobs: usize,
     ) -> Result<PathBuf> {
         let _timing = ctx
             .timings
@@ -180,7 +215,7 @@ impl AndroidBuilder {
         let cmake = CMakeConfig::for_project(ctx, build_dir.clone())
             .build_type(build_type)
             .install_prefix(install_dir.clone())
-            .jobs(schedule.jobs_per_build)
+            .jobs(jobs)
             .verbose(ctx.options.verbose);
 
         // Resolve and pass per-dep linkage as a semicolon-separated list of
@@ -302,19 +337,22 @@ impl AndroidBuilder {
         }
         let schedule = AbiBuildSchedule::new(ctx.jobs(), ctx.options.abi_jobs, abis.len())?;
         if schedule.workers > 1 {
+            let wave_len = schedule.workers.min(abis.len());
+            let (base_jobs, extra_jobs) = schedule.wave_split(wave_len);
+            let max_jobs = base_jobs + usize::from(extra_jobs > 0);
             eprintln!(
-                "Android {link_type}: {} ABI workers, {} compile jobs each (total budget {})",
+                "Android {link_type}: {} ABI workers, up to {} compile jobs each (total budget {})",
                 schedule.workers,
-                schedule.jobs_per_build,
+                max_jobs,
                 ctx.jobs()
             );
         }
-        schedule.run(abis, |abi| {
+        schedule.run(abis, |abi, jobs| {
             if ctx.options.verbose {
                 eprintln!("  Building for {}...", abi.abi_string());
             }
             let install_dir = self
-                .build_abi(ctx, ndk, abi, link_type, api_level, &schedule)
+                .build_abi(ctx, ndk, abi, link_type, api_level, &schedule, jobs)
                 .with_context(|| {
                     format!("Android {link_type}/{} build failed", abi.abi_string())
                 })?;
@@ -1389,11 +1427,20 @@ project(':main_android_sdk') { sdk ->
         {
             let plan = AbiBuildSchedule::new(jobs, requested, count).unwrap();
             assert!(plan.workers <= requested.min(count).min(jobs));
-            assert!(plan.jobs_per_build > 0);
-            assert!(plan.workers * plan.jobs_per_build <= jobs);
+            let wave_len = plan.workers.min(count);
+            let (base_jobs, extra_jobs) = plan.wave_split(wave_len);
+            assert!(base_jobs > 0);
+            assert!(extra_jobs < wave_len);
+            let used: usize = (0..wave_len)
+                .map(|index| base_jobs + usize::from(index < extra_jobs))
+                .sum();
+            assert_eq!(used, jobs);
         }
         assert!(AbiBuildSchedule::new(0, 2, 3).is_err());
-        assert!(AbiBuildSchedule::new(12, 0, 3).is_err());
+        // 0 requests automatic concurrency, which should use every ABI.
+        let auto = AbiBuildSchedule::new(12, 0, 3).unwrap();
+        assert_eq!(auto.workers, 3);
+        assert_eq!(auto.wave_split(3), (4, 0));
     }
 
     #[test]
@@ -1413,15 +1460,14 @@ project(':main_android_sdk') { sdk ->
         let active_jobs = AtomicUsize::new(0);
         let peak_jobs = AtomicUsize::new(0);
         let results = plan
-            .run(&abis, |abi| {
+            .run(&abis, |abi, jobs| {
                 let ordinal = started.fetch_add(1, Ordering::SeqCst);
-                let jobs = active_jobs.fetch_add(plan.jobs_per_build, Ordering::SeqCst)
-                    + plan.jobs_per_build;
-                peak_jobs.fetch_max(jobs, Ordering::SeqCst);
+                let active = active_jobs.fetch_add(jobs, Ordering::SeqCst) + jobs;
+                peak_jobs.fetch_max(active, Ordering::SeqCst);
                 if ordinal < 2 {
                     barrier.wait();
                 }
-                active_jobs.fetch_sub(plan.jobs_per_build, Ordering::SeqCst);
+                active_jobs.fetch_sub(jobs, Ordering::SeqCst);
                 Ok(abi)
             })
             .unwrap();
@@ -1440,7 +1486,7 @@ project(':main_android_sdk') { sdk ->
         ];
         let finished = AtomicUsize::new(0);
         let plan = AbiBuildSchedule::new(4, 2, abis.len()).unwrap();
-        let result = plan.run(&abis, |abi| {
+        let result = plan.run(&abis, |abi, _jobs| {
             finished.fetch_add(1, Ordering::SeqCst);
             if abi == AndroidAbi::Arm64V8a {
                 bail!("simulated ABI failure");

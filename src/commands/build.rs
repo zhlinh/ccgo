@@ -419,9 +419,10 @@ pub struct BuildCommand {
     #[arg(short, long)]
     pub jobs: Option<usize>,
 
-    /// Maximum concurrent Android ABIs (shares the total --jobs budget)
-    #[arg(long, default_value = "1")]
-    pub abi_jobs: std::num::NonZeroUsize,
+    /// Maximum concurrent Android ABIs (shares the total --jobs budget).
+    /// Omit to automatically keep the CPU budget busy across ABIs.
+    #[arg(long)]
+    pub abi_jobs: Option<std::num::NonZeroUsize>,
 
     /// Generate IDE project files
     #[arg(long)]
@@ -765,7 +766,7 @@ impl BuildCommand {
             use_docker,
             auto_docker: self.auto_docker,
             jobs: self.jobs,
-            abi_jobs: self.abi_jobs.get(),
+            abi_jobs: self.abi_jobs.map_or(0, |n| n.get()),
             ide_project: self.ide_project,
             release: self.release,
             stl: self.stl.as_ref().map(|s| s.as_str().to_string()),

@@ -129,10 +129,10 @@ endif()
         .min(4);
     let workers = budget.min(2);
     if workers > 1 {
+        let max_jobs = budget / workers + usize::from(budget % workers > 0);
         for linkage in ["static", "shared"] {
             assert!(stderr.contains(&format!(
-                "Android {linkage}: {workers} ABI workers, {} compile jobs each (total budget {budget})",
-                budget / workers
+                "Android {linkage}: {workers} ABI workers, up to {max_jobs} compile jobs each (total budget {budget})"
             )), "{stderr}");
         }
     }

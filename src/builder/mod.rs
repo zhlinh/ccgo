@@ -78,6 +78,7 @@ pub struct BuildOptions {
     /// Number of parallel jobs
     pub jobs: Option<usize>,
     /// Maximum Android ABIs built concurrently; shares the total jobs budget.
+    /// `0` selects the concurrency automatically to keep the budget busy.
     pub abi_jobs: usize,
     /// Generate IDE project files
     pub ide_project: bool,
@@ -141,7 +142,7 @@ impl Default for BuildOptions {
             use_docker: false,
             auto_docker: false,
             jobs: None,
-            abi_jobs: 1,
+            abi_jobs: 0,
             ide_project: false,
             release: true,
             native_only: false,
