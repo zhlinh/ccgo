@@ -206,15 +206,26 @@ fn template_section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     &tail[..tail.find(end).expect("built-in CMake section end")]
 }
 
+/// Normalize line endings so LF-based markers match on Windows checkouts.
+fn normalize_line_endings(content: &str) -> String {
+    content.replace("\r\n", "\n")
+}
+
+/// The embedded template may be checked out with CRLF line endings on Windows.
+fn builtin_find_dependencies() -> String {
+    normalize_line_endings(FIND_CCGO_DEPENDENCIES)
+}
+
 fn migrate_windows_dependencies(content: &str) -> String {
     let mut updated = content.to_string();
+    let builtin = builtin_find_dependencies();
     let sections = [
         (
             WINDOWS_LEGACY_SECTION_0,
             template_section(
-                &FIND_CCGO_DEPENDENCIES[FIND_CCGO_DEPENDENCIES
+                &builtin[builtin
                     .find("function(ccgo_detect_architecture ")
-                    .unwrap()..],
+                    .expect("built-in ccgo_detect_architecture")..],
                 "    elseif(CMAKE_SYSTEM_NAME STREQUAL \"Windows\")\n",
                 "    elseif(OHOS)",
             ),
@@ -222,7 +233,7 @@ fn migrate_windows_dependencies(content: &str) -> String {
         (
             WINDOWS_LEGACY_SECTION_1,
             template_section(
-                FIND_CCGO_DEPENDENCIES,
+                &builtin,
                 "    # Determine library directory based on platform and architecture\n",
                 "    # Find libraries based on platform",
             ),
@@ -230,7 +241,7 @@ fn migrate_windows_dependencies(content: &str) -> String {
         (
             WINDOWS_LEGACY_SECTION_2,
             template_section(
-                FIND_CCGO_DEPENDENCIES,
+                &builtin,
                 "    elseif(PLATFORM STREQUAL \"windows\")\n",
                 "    elseif(PLATFORM STREQUAL \"linux\")",
             ),
@@ -247,7 +258,7 @@ fn migrate_windows_dependencies(content: &str) -> String {
     ] {
         let marker = format!("function({name} ");
         if !updated.contains(&marker) {
-            let function = template_section(FIND_CCGO_DEPENDENCIES, &marker, "\nendfunction()");
+            let function = template_section(&builtin, &marker, "\nendfunction()");
             updated.push_str(&format!("\n{function}\nendfunction()\n"));
         }
     }
@@ -334,11 +345,16 @@ fn migrate_configuration_types(cmake_dir: &Path) -> Result<()> {
     }
     let content =
         fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let crlf = content.contains("\r\n");
+    let mut updated = normalize_line_endings(&content);
     let legacy = "set(CMAKE_CONFIGURATION_TYPES \"Debug;Release\" CACHE STRING \"\" FORCE)";
-    let updated = content.replace(
+    updated = updated.replace(
         legacy,
         "set(CMAKE_CONFIGURATION_TYPES \"Debug;Release;RelWithDebInfo;MinSizeRel\" CACHE STRING \"\" FORCE)",
     );
+    if crlf {
+        updated = updated.replace('\n', "\r\n");
+    }
     if updated != content {
         fs::write(&path, updated)
             .with_context(|| format!("Failed to update {}", path.display()))?;
@@ -439,8 +455,12 @@ fn write_templates(cmake_dir: &Path) -> Result<()> {
 }
 
 /// Write a single file to the filesystem
+///
+/// Line endings are normalized to LF so Windows checkouts do not leak CRLF into
+/// the cached templates (the migration helpers below match LF-based markers).
 fn write_file(dir: &Path, filename: &str, content: &str) -> Result<()> {
     let path = dir.join(filename);
+    let content = normalize_line_endings(content);
     fs::write(&path, content).with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(())
 }
@@ -467,26 +487,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crlf_embedded_template_does_not_break_section_lookup() {
+        let crlf = FIND_CCGO_DEPENDENCIES.replace('\n', "\r\n");
+        let normalized = normalize_line_endings(&crlf);
+        assert!(!normalized.contains('\r'));
+        for (start, end) in [
+            (
+                "    elseif(CMAKE_SYSTEM_NAME STREQUAL \"Windows\")\n",
+                "    elseif(OHOS)",
+            ),
+            (
+                "    # Determine library directory based on platform and architecture\n",
+                "    # Find libraries based on platform",
+            ),
+            (
+                "    elseif(PLATFORM STREQUAL \"windows\")\n",
+                "    elseif(PLATFORM STREQUAL \"linux\")",
+            ),
+        ] {
+            assert!(!template_section(&normalized, start, end).is_empty());
+        }
+    }
+
+    #[test]
     fn cached_windows_architecture_and_dll_lookup_are_upgraded() {
         for version in 0..3 {
             let dir = tempfile::tempdir().unwrap();
-            let current = FIND_CCGO_DEPENDENCIES;
+            let current = builtin_find_dependencies();
             let arch = template_section(
                 &current[current.find("function(ccgo_detect_architecture ").unwrap()..],
                 "    elseif(CMAKE_SYSTEM_NAME STREQUAL \"Windows\")\n",
                 "    elseif(OHOS)",
             );
             let directories = template_section(
-                current,
+                &current,
                 "    # Determine library directory based on platform and architecture\n",
                 "    # Find libraries based on platform",
             );
             let libraries = template_section(
-                current,
+                &current,
                 "    elseif(PLATFORM STREQUAL \"windows\")\n",
                 "    elseif(PLATFORM STREQUAL \"linux\")",
             );
-            let mut legacy = current.to_string();
+            let mut legacy = current.clone();
             for (section, old) in [
                 (arch, WINDOWS_LEGACY_SECTION_0),
                 (directories, WINDOWS_LEGACY_SECTION_1),
@@ -499,7 +542,7 @@ mod tests {
                 "ccgo_detect_windows_architecture",
             ] {
                 let function =
-                    template_section(current, &format!("function({name} "), "\nendfunction()");
+                    template_section(&current, &format!("function({name} "), "\nendfunction()");
                 legacy = legacy.replace(&format!("{function}\nendfunction()"), "");
             }
             legacy.push_str("\n# local Windows customization\n");
