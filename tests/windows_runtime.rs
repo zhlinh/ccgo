@@ -262,6 +262,14 @@ endforeach()
     );
 }
 
+fn combined_output(output: &std::process::Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    // CMake wraps long paths, so collapse whitespace before matching messages.
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[test]
 fn windows_dll_without_an_import_library_reports_the_missing_file() {
     let output = configure_windows_probe(
@@ -275,5 +283,6 @@ ccgo_find_dependency_libraries(probe "${CMAKE_BINARY_DIR}/dep" windows x86 share
 "#,
     );
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no import library"));
+    let output = combined_output(&output);
+    assert!(output.contains("no import library"), "{output}");
 }
