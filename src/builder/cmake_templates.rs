@@ -211,6 +211,12 @@ fn normalize_line_endings(content: &str) -> String {
     content.replace("\r\n", "\n")
 }
 
+/// Append a line (plus its line ending) without embedding `\n` inside a longer literal.
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
+}
+
 /// The embedded template may be checked out with CRLF line endings on Windows.
 fn builtin_find_dependencies() -> String {
     normalize_line_endings(FIND_CCGO_DEPENDENCIES)
@@ -259,23 +265,35 @@ fn migrate_windows_dependencies(content: &str) -> String {
         let marker = format!("function({name} ");
         if !updated.contains(&marker) {
             let function = template_section(&builtin, &marker, "\nendfunction()");
-            updated.push_str(&format!("\n{function}\nendfunction()\n"));
+            updated.push('\n');
+            push_line(&mut updated, function);
+            push_line(&mut updated, "endfunction()");
         }
     }
-    let initialize = "    set(LIBRARIES \"\")\n    set(RUNTIME_FILES \"\")";
-    if !updated.contains(initialize) {
-        updated = updated.replace("    set(LIBRARIES \"\")", initialize);
+    let libraries_init = "    set(LIBRARIES \"\")";
+    let mut initialize = String::new();
+    push_line(&mut initialize, libraries_init);
+    initialize.push_str("    set(RUNTIME_FILES \"\")");
+    if !updated.contains(&initialize) {
+        updated = updated.replace(libraries_init, &initialize);
     }
     // DLL locations are kept separate from the import libraries passed to the linker.
-    let export = "        set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_RUNTIME_FILES ${RUNTIME_FILES} PARENT_SCOPE)";
-    if !updated.contains(export) {
-        let shared = "        set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES ${LIBRARIES} PARENT_SCOPE)";
-        updated = updated.replace(shared, &format!("{shared}\n{export}"));
-    }
-    let export = "                    set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_RUNTIME_FILES ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_RUNTIME_FILES} PARENT_SCOPE)";
-    if !updated.contains(export) {
-        let shared = "                    set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES} PARENT_SCOPE)";
-        updated = updated.replace(shared, &format!("{shared}\n{export}"));
+    for (shared, export) in [
+        (
+            "        set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES ${LIBRARIES} PARENT_SCOPE)",
+            "        set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_RUNTIME_FILES ${RUNTIME_FILES} PARENT_SCOPE)",
+        ),
+        (
+            "                    set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES} PARENT_SCOPE)",
+            "                    set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_RUNTIME_FILES ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_RUNTIME_FILES} PARENT_SCOPE)",
+        ),
+    ] {
+        if !updated.contains(export) {
+            let mut replacement = String::new();
+            push_line(&mut replacement, shared);
+            replacement.push_str(export);
+            updated = updated.replace(shared, &replacement);
+        }
     }
     updated
 }
