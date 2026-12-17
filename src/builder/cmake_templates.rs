@@ -37,6 +37,26 @@ const TEMPLATE_EXTERNAL_DOWNLOAD: &str =
 const TEMPLATE_SRC_SUBDIR_CMAKELISTS: &str =
     include_str!("../../cmake/template/Src.SubDir.CMakeLists.txt.in");
 
+// Explicit dependency discovery roots. Older cached copies hardcoded the
+// dependency scan directories; patch them in place so variant overlays can be
+// selected via CCGO_VENDOR_DIR / CCGO_DEPS_DIR without overwriting user edits.
+const FIND_DEPS_EXPLICIT_ROOTS_OLD: &str = r#"    set(CCGO_DEP_DIRS
+        "${PROJECT_ROOT}/vendor"        # Vendored dependencies (highest priority)
+        "${PROJECT_ROOT}/.ccgo/deps"    # Dependencies from 'ccgo install'
+        "${PROJECT_ROOT}/third_party"   # Manual third-party libraries (lowest priority)
+    )"#;
+const FIND_DEPS_EXPLICIT_ROOTS_NEW: &str = r#"    if(NOT DEFINED CCGO_VENDOR_DIR)
+        set(CCGO_VENDOR_DIR "${PROJECT_ROOT}/vendor")
+    endif()
+    if(NOT DEFINED CCGO_DEPS_DIR)
+        set(CCGO_DEPS_DIR "${PROJECT_ROOT}/.ccgo/deps")
+    endif()
+    set(CCGO_DEP_DIRS
+        "${CCGO_VENDOR_DIR}"    # Vendored dependencies (highest priority)
+        "${CCGO_DEPS_DIR}"      # Dependencies from 'ccgo install'
+        "${PROJECT_ROOT}/third_party"   # Manual third-party libraries (lowest priority)
+    )"#;
+
 // Precise edits update built-in behavior without replacing cached user customizations.
 const TEMPLATE_COMPATIBILITY_EDITS: &[(&str, &[(&str, &str)])] = &[
     ("template/Root.CMakeLists.txt.in", &[
@@ -52,6 +72,7 @@ const TEMPLATE_COMPATIBILITY_EDITS: &[(&str, &[(&str, &str)])] = &[
          "                    elseif(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES)\n                        set(CCGO_DEPENDENCY_${DEP_NAME_UPPER}_LIBRARIES ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES} PARENT_SCOPE)\n                        message(STATUS \"  - Libraries (shared fallback): ${CCGO_DEPENDENCY_${DEP_NAME_UPPER}_SHARED_LIBRARIES}\")\n                    endif()\n\n                    # Export both static and shared libraries"),
         ("    message(STATUS \"CCGO Dependencies: Linked ${DEP_NAME} to ${TARGET_NAME}\")",
          "    # Tests run from the install directory, where CMake strips the build RPATH.\n    if(UNIX)\n        foreach(_library IN LISTS CCGO_DEPENDENCY_${DEP_NAME_UPPER}_LIBRARIES)\n            if(_library MATCHES \"\\\\.(so(\\\\.[0-9.]+)?|dylib|framework|xcframework)$\")\n                get_filename_component(_runtime_dir \"${_library}\" DIRECTORY)\n                set_property(TARGET ${TARGET_NAME} APPEND PROPERTY BUILD_RPATH \"${_runtime_dir}\")\n                set_property(TARGET ${TARGET_NAME} APPEND PROPERTY INSTALL_RPATH \"${_runtime_dir}\")\n            endif()\n        endforeach()\n    endif()\n\n    message(STATUS \"CCGO Dependencies: Linked ${DEP_NAME} to ${TARGET_NAME}\")"),
+        (FIND_DEPS_EXPLICIT_ROOTS_OLD, FIND_DEPS_EXPLICIT_ROOTS_NEW),
     ]),
     ("CMakeFunctions.cmake", &[
         ("function(add_subdirectories_recursively out_dir_list root_dir)",
@@ -396,6 +417,17 @@ fn is_templates_current(cmake_dir: &Path) -> bool {
         }
     }
 
+    // The dependency discovery module gained explicit roots. A cached copy that
+    // predates them must be refreshed (normally patched in place by
+    // migrate_cached_templates, so this only rewrites when that cannot apply).
+    // Match the functional defaults, not the variable name alone, since the
+    // header comment also mentions the names.
+    if let Ok(content) = fs::read_to_string(cmake_dir.join("FindCCGODependencies.cmake")) {
+        if !normalize_line_endings(&content).contains(FIND_DEPS_EXPLICIT_ROOTS_NEW) {
+            return false;
+        }
+    }
+
     true
 }
 
@@ -678,5 +710,139 @@ endif()
         fs::write(&path, content).unwrap();
         migrate_configuration_types(dir.path()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn find_dependencies_honors_explicit_roots() {
+        // Dependency discovery must scan the variant overlay roots when the
+        // builder passes CCGO_DEPS_DIR / CCGO_VENDOR_DIR, and fall back to the
+        // base roots (.ccgo/deps and vendor) otherwise. third_party is always
+        // scanned under PROJECT_ROOT.
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+
+        // Probe the exact embedded module, so the test exercises the shipped file.
+        fs::write(
+            project.join("FindCCGODependencies.cmake"),
+            FIND_CCGO_DEPENDENCIES,
+        )
+        .unwrap();
+
+        for dep in ["base-only", "variant-only", "base-v", "manual"] {
+            let root = match dep {
+                "base-only" => project.join(".ccgo/deps/base-only"),
+                "variant-only" => project.join(".ccgo/variant-deps/oversea/variant-only"),
+                "base-v" => project.join("vendor/base-v"),
+                _ => project.join("third_party/manual"),
+            };
+            fs::create_dir_all(root.join("include")).unwrap();
+            fs::create_dir_all(root.join("lib/linux")).unwrap();
+        }
+
+        fs::write(
+            project.join("CMakeLists.txt"),
+            r#"
+cmake_minimum_required(VERSION 3.15)
+project(variant_probe NONE)
+set(CMAKE_SYSTEM_NAME Linux)
+include("${CMAKE_CURRENT_LIST_DIR}/FindCCGODependencies.cmake")
+find_ccgo_dependencies()
+message(STATUS "NAMES=${CCGO_DEPENDENCY_NAMES}")
+"#,
+        )
+        .unwrap();
+
+        let run = |build: &str, extra: &[String]| {
+            let mut cmd = std::process::Command::new("cmake");
+            cmd.arg("-S")
+                .arg(project)
+                .arg("-B")
+                .arg(project.join(build));
+            cmd.args(extra);
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        };
+
+        // Explicit roots select the variant overlay; base roots are not scanned.
+        let variant = run(
+            "build-variant",
+            &[
+                format!(
+                    "-DCCGO_DEPS_DIR={}",
+                    project.join(".ccgo/variant-deps/oversea").display()
+                ),
+                format!(
+                    "-DCCGO_VENDOR_DIR={}",
+                    project.join("vendor/.variants/oversea").display()
+                ),
+            ],
+        );
+        assert!(variant.contains("variant-only"), "{variant}");
+        assert!(variant.contains("manual"), "{variant}");
+        assert!(!variant.contains("base-only"), "{variant}");
+        assert!(!variant.contains("base-v"), "{variant}");
+
+        // Defaults scan the base managed and vendored roots.
+        let base = run("build-base", &[]);
+        assert!(base.contains("base-only"), "{base}");
+        assert!(base.contains("base-v"), "{base}");
+        assert!(base.contains("manual"), "{base}");
+        assert!(!base.contains("variant-only"), "{base}");
+    }
+
+    #[test]
+    fn stale_find_dependencies_cache_is_refreshed_with_explicit_roots() {
+        // Simulate a cached FindCCGODependencies.cmake predating explicit roots
+        // by restoring the hardcoded CCGO_DEP_DIRS block, then verify the
+        // migration pass reintroduces CCGO_DEPS_DIR / CCGO_VENDOR_DIR.
+        let dir = tempfile::tempdir().unwrap();
+        let current = builtin_find_dependencies();
+        assert!(current.contains(FIND_DEPS_EXPLICIT_ROOTS_NEW));
+        let legacy = current.replace(FIND_DEPS_EXPLICIT_ROOTS_NEW, FIND_DEPS_EXPLICIT_ROOTS_OLD);
+        assert!(legacy.contains(FIND_DEPS_EXPLICIT_ROOTS_OLD));
+        assert!(!legacy.contains(FIND_DEPS_EXPLICIT_ROOTS_NEW));
+
+        let path = dir.path().join("FindCCGODependencies.cmake");
+        fs::write(&path, &legacy).unwrap();
+        migrate_cached_templates(dir.path()).unwrap();
+
+        let refreshed = fs::read_to_string(&path).unwrap();
+        assert!(
+            refreshed.contains(FIND_DEPS_EXPLICIT_ROOTS_NEW),
+            "{refreshed}"
+        );
+        migrate_cached_templates(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), refreshed);
+    }
+
+    #[test]
+    fn is_templates_current_detects_stale_find_dependencies() {
+        // A cached module missing the explicit roots must be treated as stale so
+        // get_cmake_dir() rewrites it (as a fallback to the in-place migration).
+        let dir = tempfile::tempdir().unwrap();
+        write_templates(dir.path()).unwrap();
+        assert!(is_templates_current(dir.path()));
+
+        let path = dir.path().join("FindCCGODependencies.cmake");
+        let current = fs::read_to_string(&path).unwrap();
+
+        // CRLF line endings (Windows checkouts) must still count as current.
+        let crlf = current.replace('\n', "\r\n");
+        fs::write(&path, &crlf).unwrap();
+        assert!(is_templates_current(dir.path()));
+
+        let stale = current.replace(FIND_DEPS_EXPLICIT_ROOTS_NEW, FIND_DEPS_EXPLICIT_ROOTS_OLD);
+        fs::write(&path, &stale).unwrap();
+        assert!(!is_templates_current(dir.path()));
     }
 }

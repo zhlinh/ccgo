@@ -6,6 +6,13 @@
 #   2. .ccgo/deps/       - Dependencies from 'ccgo install' (not committed)
 #   3. third_party/      - Manual third-party libraries (committed to git)
 #
+# The vendored and managed dependency roots may be overridden before calling
+# find_ccgo_dependencies() so variant overlays can be selected (for example
+# vendor/.variants/<slug> and .ccgo/variant-deps/<slug>):
+#   CCGO_VENDOR_DIR  - Vendored dependency root (default ${PROJECT_ROOT}/vendor)
+#   CCGO_DEPS_DIR    - Installed dependency root (default ${PROJECT_ROOT}/.ccgo/deps)
+# third_party/ always resolves under ${PROJECT_ROOT}/third_party.
+#
 # This module sets:
 #   CCGO_DEPENDENCIES_FOUND    - TRUE if any dependencies found
 #   CCGO_DEPENDENCY_NAMES      - Discovered names, respecting directory priority
@@ -298,9 +305,18 @@ function(find_ccgo_dependencies)
 
     # Define dependency directories in priority order
     # Higher priority directories are scanned first, and their dependencies take precedence
+    # The builder may select variant overlay roots by passing CCGO_VENDOR_DIR
+    # (vendored deps) and CCGO_DEPS_DIR (installed deps); both default to the
+    # base roots below.
+    if(NOT DEFINED CCGO_VENDOR_DIR)
+        set(CCGO_VENDOR_DIR "${PROJECT_ROOT}/vendor")
+    endif()
+    if(NOT DEFINED CCGO_DEPS_DIR)
+        set(CCGO_DEPS_DIR "${PROJECT_ROOT}/.ccgo/deps")
+    endif()
     set(CCGO_DEP_DIRS
-        "${PROJECT_ROOT}/vendor"        # Vendored dependencies (highest priority)
-        "${PROJECT_ROOT}/.ccgo/deps"    # Dependencies from 'ccgo install'
+        "${CCGO_VENDOR_DIR}"    # Vendored dependencies (highest priority)
+        "${CCGO_DEPS_DIR}"      # Dependencies from 'ccgo install'
         "${PROJECT_ROOT}/third_party"   # Manual third-party libraries (lowest priority)
     )
 
