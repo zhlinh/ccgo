@@ -60,6 +60,10 @@ pub struct VendorCommand {
     /// Remove .git directories from vendored dependencies
     #[arg(long, default_value = "true")]
     pub strip_git: bool,
+
+    /// Variant-scoped dependency overlay (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    pub variant: Vec<String>,
 }
 
 /// Vendor metadata file structure
@@ -98,6 +102,10 @@ pub struct VendorMetadata {
 pub struct VendoredPackage {
     /// Package name
     pub name: String,
+
+    /// Variants this package entry is scoped to (empty = base dependency set)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
 
     /// Package version
     pub version: String,
@@ -176,6 +184,11 @@ impl VendorConfig {
             content.push_str(&format!("name = \"{}\"\n", pkg.name));
             content.push_str(&format!("version = \"{}\"\n", pkg.version));
             content.push_str(&format!("source = \"{}\"\n", pkg.source));
+            if !pkg.variants.is_empty() {
+                let variants: Vec<String> =
+                    pkg.variants.iter().map(|v| format!("\"{}\"", v)).collect();
+                content.push_str(&format!("variants = [{}]\n", variants.join(", ")));
+            }
             if let Some(ref vendored_at) = pkg.vendored_at {
                 content.push_str(&format!("vendored_at = \"{}\"\n", vendored_at));
             }
@@ -191,19 +204,29 @@ impl VendorConfig {
         Ok(())
     }
 
-    /// Get a vendored package by name
-    pub fn get_package(&self, name: &str) -> Option<&VendoredPackage> {
-        self.packages.iter().find(|p| p.name == name)
+    /// Get a vendored package by name and variant scope
+    pub fn get_package(&self, name: &str, variants: &[String]) -> Option<&VendoredPackage> {
+        self.packages
+            .iter()
+            .find(|p| p.name == name && p.variants.as_slice() == variants)
     }
 
-    /// Add or update a package
+    /// Add or update a package, keyed by `(variants, name)`
     pub fn upsert_package(&mut self, pkg: VendoredPackage) {
-        if let Some(existing) = self.packages.iter_mut().find(|p| p.name == pkg.name) {
+        if let Some(existing) = self
+            .packages
+            .iter_mut()
+            .find(|p| p.name == pkg.name && p.variants == pkg.variants)
+        {
             *existing = pkg;
         } else {
             self.packages.push(pkg);
         }
-        self.packages.sort_by(|a, b| a.name.cmp(&b.name));
+        self.packages.sort_by(|a, b| {
+            a.variants
+                .cmp(&b.variants)
+                .then_with(|| a.name.cmp(&b.name))
+        });
     }
 }
 
@@ -217,11 +240,11 @@ impl VendorCommand {
         let project_dir = std::env::current_dir().context("Failed to get current directory")?;
         let vendor_dir = project_dir.join(&self.path);
 
-        println!("\nProject directory: {}", project_dir.display());
-        println!("Vendor directory: {}", vendor_dir.display());
-
         // Load CCGO.toml
         let config = CcgoConfig::load().context("Failed to load CCGO.toml")?;
+
+        // Resolve the effective dependency set for the selected variants.
+        let effective = config.effective_dependencies(&self.variant)?;
 
         // Load lockfile (required for vendor)
         let lockfile = Lockfile::load(&project_dir)?.ok_or_else(|| {
@@ -231,29 +254,44 @@ impl VendorCommand {
             )
         })?;
 
-        let dependencies = &config.dependencies;
-        if dependencies.is_empty() {
+        // Only vendor the packages scoped to the selected overlay variants.
+        let packages_to_vendor = lockfile.packages_for_variants(&effective.overlay_variants);
+        if packages_to_vendor.is_empty() {
             println!("\n   ℹ️  No dependencies to vendor");
             return Ok(());
         }
 
-        // Load existing vendor config
-        let existing_vendor_config = VendorConfig::load(&vendor_dir)?;
+        // Variant-isolated vendor root (the base vendor dir when no overlay).
+        let vendor_root = effective.vendor_root(&vendor_dir);
+
+        println!("\nProject directory: {}", project_dir.display());
+        println!("Vendor directory: {}", vendor_root.display());
+
+        // Load existing vendor config from the variant-isolated root.
+        let existing_vendor_config = VendorConfig::load(&vendor_root)?;
 
         // Verify mode
         if self.verify {
-            return self.verify_vendor(&vendor_dir, &lockfile, existing_vendor_config.as_ref());
+            return self.verify_vendor(
+                &vendor_root,
+                &lockfile,
+                &effective.overlay_variants,
+                existing_vendor_config.as_ref(),
+            );
         }
 
         // Create vendor directory
-        fs::create_dir_all(&vendor_dir).with_context(|| {
+        fs::create_dir_all(&vendor_root).with_context(|| {
             format!(
                 "Failed to create vendor directory: {}",
-                vendor_dir.display()
+                vendor_root.display()
             )
         })?;
 
-        println!("\n📦 Vendoring {} dependencies...", lockfile.packages.len());
+        println!(
+            "\n📦 Vendoring {} dependencies...",
+            packages_to_vendor.len()
+        );
 
         let ccgo_home = Self::get_ccgo_home();
         let mut vendor_config = VendorConfig::new();
@@ -264,13 +302,15 @@ impl VendorCommand {
         // Track which packages we're vendoring (for cleanup)
         let mut vendored_names: Vec<String> = Vec::new();
 
-        for locked_pkg in &lockfile.packages {
+        for locked_pkg in packages_to_vendor {
             vendored_names.push(locked_pkg.name.clone());
 
             // Check if already vendored and up-to-date
             if !self.sync {
                 if let Some(ref existing) = existing_vendor_config {
-                    if let Some(existing_pkg) = existing.get_package(&locked_pkg.name) {
+                    if let Some(existing_pkg) =
+                        existing.get_package(&locked_pkg.name, &locked_pkg.variants)
+                    {
                         if existing_pkg.source == locked_pkg.source {
                             if verbose {
                                 println!("   ⏭️  {} already vendored", locked_pkg.name);
@@ -283,7 +323,7 @@ impl VendorCommand {
                 }
             }
 
-            match self.vendor_package(locked_pkg, &project_dir, &vendor_dir, &ccgo_home, verbose) {
+            match self.vendor_package(locked_pkg, &project_dir, &vendor_root, &ccgo_home, verbose) {
                 Ok(vendored_pkg) => {
                     println!("   ✓ Vendored {}", locked_pkg.name);
                     vendor_config.upsert_package(vendored_pkg);
@@ -298,12 +338,12 @@ impl VendorCommand {
 
         // Clean up unused dependencies
         if !self.no_delete {
-            self.cleanup_unused(&vendor_dir, &vendored_names, verbose)?;
+            self.cleanup_unused(&vendor_root, &vendored_names, verbose)?;
         }
 
         // Save vendor config
         vendor_config.metadata.generated_at = Some(chrono::Local::now().to_rfc3339());
-        vendor_config.save(&vendor_dir)?;
+        vendor_config.save(&vendor_root)?;
 
         // Summary
         println!("\n{}", "=".repeat(80));
@@ -316,7 +356,7 @@ impl VendorCommand {
         if failed_count > 0 {
             println!("✗ Failed: {}", failed_count);
         }
-        println!("\n📁 Vendor directory: {}", vendor_dir.display());
+        println!("\n📁 Vendor directory: {}", vendor_root.display());
 
         // Usage hint
         println!("\n💡 To use vendored dependencies:");
@@ -382,6 +422,7 @@ impl VendorCommand {
 
         Ok(VendoredPackage {
             name: locked_pkg.name.clone(),
+            variants: locked_pkg.variants.clone(),
             version: locked_pkg.version.clone(),
             source: locked_pkg.source.clone(),
             vendored_at: Some(chrono::Local::now().to_rfc3339()),
@@ -586,8 +627,9 @@ impl VendorCommand {
     /// Verify vendor directory integrity
     fn verify_vendor(
         &self,
-        vendor_dir: &Path,
+        vendor_root: &Path,
         lockfile: &Lockfile,
+        overlay_variants: &[String],
         vendor_config: Option<&VendorConfig>,
     ) -> Result<()> {
         println!("\n🔍 Verifying vendor directory...");
@@ -599,15 +641,19 @@ impl VendorCommand {
         let mut outdated = Vec::new();
         let mut corrupted = Vec::new();
 
-        for locked_pkg in &lockfile.packages {
-            let pkg_dir = vendor_dir.join(&locked_pkg.name);
+        let packages = lockfile.packages_for_variants(overlay_variants);
+
+        for locked_pkg in packages {
+            let pkg_dir = vendor_root.join(&locked_pkg.name);
 
             if !pkg_dir.exists() {
                 missing.push(locked_pkg.name.clone());
                 continue;
             }
 
-            if let Some(vendored) = vendor_config.get_package(&locked_pkg.name) {
+            if let Some(vendored) =
+                vendor_config.get_package(&locked_pkg.name, &locked_pkg.variants)
+            {
                 // Check source match
                 if vendored.source != locked_pkg.source {
                     outdated.push(locked_pkg.name.clone());
@@ -635,7 +681,10 @@ impl VendorCommand {
 
         if missing.is_empty() && outdated.is_empty() && corrupted.is_empty() {
             println!("\n✓ Vendor directory is up-to-date");
-            println!("  {} packages verified", lockfile.packages.len());
+            println!(
+                "  {} packages verified",
+                lockfile.packages_for_variants(overlay_variants).len()
+            );
             Ok(())
         } else {
             println!("\n⚠️  Vendor directory needs update:");
@@ -659,5 +708,100 @@ impl VendorCommand {
             .map(|dirs| dirs.home_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".ccgo")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::EffectiveDependencies;
+
+    fn vendored(name: &str, version: &str, variants: &[&str]) -> VendoredPackage {
+        VendoredPackage {
+            name: name.to_string(),
+            variants: variants.iter().map(|v| v.to_string()).collect(),
+            version: version.to_string(),
+            source: format!("registry+{name}@{version}"),
+            vendored_at: None,
+            checksum: None,
+        }
+    }
+
+    #[test]
+    fn vendor_config_roundtrip_preserves_base_and_variant_packages() {
+        let mut config = VendorConfig::new();
+        config.upsert_package(vendored("lib", "1.0.0", &[]));
+        config.upsert_package(vendored("lib", "2.0.0", &["oversea"]));
+        assert_eq!(config.packages.len(), 2);
+
+        let temp = tempfile::tempdir().unwrap();
+        config.save(temp.path()).unwrap();
+
+        let loaded = VendorConfig::load(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.packages.len(), 2);
+        assert_eq!(loaded.get_package("lib", &[]).unwrap().version, "1.0.0");
+        assert_eq!(
+            loaded
+                .get_package("lib", &["oversea".to_string()])
+                .unwrap()
+                .version,
+            "2.0.0"
+        );
+
+        // Base package emits no `variants` line; the variant package emits one.
+        let content = std::fs::read_to_string(temp.path().join(VENDOR_TOML)).unwrap();
+        assert_eq!(content.matches("variants =").count(), 1, "got: {content}");
+    }
+
+    #[test]
+    fn get_package_is_isolated_by_variants() {
+        let mut config = VendorConfig::new();
+        config.upsert_package(vendored("lib", "1.0.0", &[]));
+        config.upsert_package(vendored("lib", "2.0.0", &["oversea"]));
+
+        assert!(config.get_package("lib", &[]).is_some());
+        assert!(config
+            .get_package("lib", &["oversea".to_string()])
+            .is_some());
+        assert!(config.get_package("lib", &["other".to_string()]).is_none());
+        assert!(config.get_package("missing", &[]).is_none());
+    }
+
+    #[test]
+    fn upsert_preserves_both_variant_scopes() {
+        let mut config = VendorConfig::new();
+        config.upsert_package(vendored("lib", "1.0.0", &[]));
+        config.upsert_package(vendored("lib", "2.0.0", &["oversea"]));
+
+        // Re-upserting the base entry must not clobber the oversea entry.
+        config.upsert_package(vendored("lib", "1.1.0", &[]));
+
+        assert_eq!(config.packages.len(), 2);
+        assert_eq!(config.get_package("lib", &[]).unwrap().version, "1.1.0");
+        assert_eq!(
+            config
+                .get_package("lib", &["oversea".to_string()])
+                .unwrap()
+                .version,
+            "2.0.0"
+        );
+    }
+
+    #[test]
+    fn vendor_root_for_custom_path_isolates_overlay() {
+        let oversea = EffectiveDependencies {
+            overlay_variants: vec!["oversea".to_string()],
+            deps: vec![],
+        };
+        assert_eq!(
+            oversea.vendor_root(Path::new("custom")),
+            Path::new("custom").join(".variants").join("oversea")
+        );
+
+        let base = EffectiveDependencies {
+            overlay_variants: vec![],
+            deps: vec![],
+        };
+        assert_eq!(base.vendor_root(Path::new("custom")), Path::new("custom"));
     }
 }

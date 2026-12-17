@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::{CcgoConfig, DependencyConfig};
+use crate::config::{CcgoConfig, DependencyConfig, EffectiveDependencies};
 use crate::version::VersionReq;
 
 /// Update dependencies to latest compatible versions
@@ -30,6 +30,18 @@ pub struct UpdateCommand {
     /// Update to exact version (ignores version constraints)
     #[arg(long, requires = "dependency")]
     pub exact: Option<String>,
+
+    /// Variant-scoped dependency overlay (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    pub variant: Vec<String>,
+}
+
+/// Resolve the install directory for `name` under the effective deps root.
+///
+/// Base deps live in `<project>/.ccgo/deps/<name>`; variant-overlay deps live
+/// in `<project>/.ccgo/variant-deps/<slug>/<name>`.
+fn dep_path(project_dir: &Path, effective: &EffectiveDependencies, name: &str) -> PathBuf {
+    effective.deps_dir(project_dir).join(name)
 }
 
 impl UpdateCommand {
@@ -44,22 +56,26 @@ impl UpdateCommand {
             bail!("CCGO.toml not found in current directory.");
         }
 
+        let project_dir = std::env::current_dir().context("Failed to get current directory")?;
         let config = CcgoConfig::load().context("Failed to load CCGO.toml")?;
 
-        if config.dependencies.is_empty() {
+        // Resolve the effective dependency set for the selected variants.
+        let effective = config.effective_dependencies(&self.variant)?;
+
+        if effective.deps.is_empty() {
             println!("\n   ℹ️  No dependencies to update");
             return Ok(());
         }
 
         // Filter dependencies to update
         let deps_to_update: Vec<&DependencyConfig> = if let Some(ref dep_name) = self.dependency {
-            config
-                .dependencies
+            effective
+                .deps
                 .iter()
                 .filter(|d| &d.name == dep_name)
                 .collect()
         } else {
-            config.dependencies.iter().collect()
+            effective.deps.iter().collect()
         };
 
         if deps_to_update.is_empty() {
@@ -80,7 +96,7 @@ impl UpdateCommand {
         let mut errors = Vec::new();
 
         for dep in deps_to_update {
-            match self.check_dependency_update(dep, verbose) {
+            match self.check_dependency_update(dep, &project_dir, &effective, verbose) {
                 Ok(Some(update_info)) => {
                     println!(
                         "   ⬆  {} {} → {}",
@@ -136,6 +152,8 @@ impl UpdateCommand {
     fn check_dependency_update(
         &self,
         dep: &DependencyConfig,
+        project_dir: &Path,
+        effective: &EffectiveDependencies,
         _verbose: bool,
     ) -> Result<Option<UpdateInfo>> {
         // Handle exact version override
@@ -152,7 +170,7 @@ impl UpdateCommand {
 
         // For git dependencies, check for new commits
         if dep.git.is_some() {
-            return self.check_git_update(dep);
+            return self.check_git_update(dep, project_dir, effective);
         }
 
         // For path dependencies, check local version
@@ -167,21 +185,26 @@ impl UpdateCommand {
     }
 
     /// Check for git dependency updates
-    fn check_git_update(&self, dep: &DependencyConfig) -> Result<Option<UpdateInfo>> {
+    fn check_git_update(
+        &self,
+        dep: &DependencyConfig,
+        project_dir: &Path,
+        effective: &EffectiveDependencies,
+    ) -> Result<Option<UpdateInfo>> {
         let git_url = dep.git.as_ref().unwrap();
-        let deps_dir = Path::new(".ccgo").join("deps").join(&dep.name);
+        let install_dir = dep_path(project_dir, effective, &dep.name);
 
-        if !deps_dir.exists() {
+        if !install_dir.exists() {
             return Ok(None); // Not installed yet
         }
 
         // Get current commit
-        let current_commit = self.get_git_revision(&deps_dir)?;
+        let current_commit = self.get_git_revision(&install_dir)?;
 
         // Fetch latest from remote
         let output = std::process::Command::new("git")
             .args(["fetch", "origin"])
-            .current_dir(&deps_dir)
+            .current_dir(&install_dir)
             .output()
             .context("Failed to fetch from git remote")?;
 
@@ -194,7 +217,7 @@ impl UpdateCommand {
 
         // Get remote commit
         let branch = dep.branch.as_deref().unwrap_or("main");
-        let remote_commit = self.get_git_revision_of_branch(&deps_dir, branch)?;
+        let remote_commit = self.get_git_revision_of_branch(&install_dir, branch)?;
 
         if current_commit != remote_commit {
             Ok(Some(UpdateInfo {
@@ -360,6 +383,31 @@ enum UpdateSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn effective(variants: &[&str]) -> EffectiveDependencies {
+        EffectiveDependencies {
+            overlay_variants: variants.iter().map(|v| v.to_string()).collect(),
+            deps: vec![],
+        }
+    }
+
+    #[test]
+    fn dep_path_uses_base_deps_dir() {
+        let eff = effective(&[]);
+        assert_eq!(
+            dep_path(Path::new("/proj"), &eff, "lib"),
+            Path::new("/proj/.ccgo/deps/lib")
+        );
+    }
+
+    #[test]
+    fn dep_path_uses_variant_deps_dir() {
+        let eff = effective(&["oversea"]);
+        assert_eq!(
+            dep_path(Path::new("/proj"), &eff, "lib"),
+            Path::new("/proj/.ccgo/variant-deps/oversea/lib")
+        );
+    }
 
     #[test]
     fn test_update_info_creation() {

@@ -15,10 +15,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::{CcgoConfig, DependencyConfig};
+use crate::config::{CcgoConfig, DependencyConfig, EffectiveDependencies};
+use crate::lockfile::{Lockfile, LOCKFILE_NAME};
 
 /// Output format for tree command
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
@@ -65,6 +65,10 @@ pub struct TreeCommand {
     /// Highlight version conflicts
     #[arg(long)]
     pub conflicts: bool,
+
+    /// Variant-scoped dependency overlay (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    pub variant: Vec<String>,
 }
 
 // ============================================================================
@@ -192,20 +196,23 @@ impl TreeCommand {
         // Get package info (required for tree command)
         let package = config.require_package()?;
 
+        // Resolve the effective dependency set for the selected variants.
+        let effective = self.effective_deps(&config)?;
+
         // Handle invert mode (reverse dependency lookup)
         if let Some(ref target) = self.invert {
-            return self.execute_invert(target, &config, &project_dir);
+            return self.execute_invert(target, &config, &effective, &project_dir);
         }
 
-        if config.dependencies.is_empty() {
+        if effective.deps.is_empty() {
             return self.handle_empty_dependencies(package);
         }
 
         // Load lock file if requested or available
-        let lock_info = self.load_lock_info(&project_dir)?;
+        let lock_info = self.load_lock_info(&project_dir, &effective)?;
 
         // Resolve all dependencies into ResolvedDep tree
-        let resolved = self.resolve_dependencies(&config.dependencies, &lock_info, &project_dir)?;
+        let resolved = self.resolve_dependencies(&effective.deps, &lock_info, &project_dir)?;
 
         // Handle duplicates-only mode
         if self.duplicates {
@@ -213,7 +220,18 @@ impl TreeCommand {
         }
 
         // Output based on format
-        self.output_by_format(package, &config, &resolved, &lock_info, &project_dir)
+        self.output_by_format(
+            package,
+            &effective.deps,
+            &resolved,
+            &lock_info,
+            &project_dir,
+        )
+    }
+
+    /// Resolve the effective dependency set for the selected `--variant`s.
+    fn effective_deps(&self, config: &CcgoConfig) -> Result<EffectiveDependencies> {
+        config.effective_dependencies(&self.variant)
     }
 
     /// Handle the case when there are no dependencies
@@ -233,13 +251,17 @@ impl TreeCommand {
     }
 
     /// Load lock file info based on locked flag
-    fn load_lock_info(&self, project_dir: &Path) -> Result<Option<LockInfo>> {
+    fn load_lock_info(
+        &self,
+        project_dir: &Path,
+        effective: &EffectiveDependencies,
+    ) -> Result<Option<LockInfo>> {
         if self.locked {
-            Self::load_lock_file(project_dir)
-                .context("Failed to load CCGO.toml.lock")
+            Self::load_lock_file(project_dir, effective)
+                .context("Failed to load lockfile")
                 .map(Some)
         } else {
-            Ok(Self::load_lock_file(project_dir).ok())
+            Ok(Self::load_lock_file(project_dir, effective).ok())
         }
     }
 
@@ -247,18 +269,16 @@ impl TreeCommand {
     fn output_by_format(
         &self,
         package: &crate::config::PackageConfig,
-        config: &CcgoConfig,
+        deps: &[DependencyConfig],
         resolved: &[ResolvedDep],
         lock_info: &Option<LockInfo>,
         project_dir: &Path,
     ) -> Result<()> {
         match self.format {
-            OutputFormat::Json => {
-                self.output_json(&package.name, &package.version, config, resolved)
-            }
-            OutputFormat::Dot => self.output_dot(&package.name, &package.version, config, resolved),
+            OutputFormat::Json => self.output_json(&package.name, &package.version, resolved),
+            OutputFormat::Dot => self.output_dot(&package.name, &package.version, resolved),
             OutputFormat::Text => {
-                self.output_text_and_conflicts(package, config, resolved, lock_info, project_dir)
+                self.output_text_and_conflicts(package, deps, resolved, lock_info, project_dir)
             }
         }
     }
@@ -267,7 +287,7 @@ impl TreeCommand {
     fn output_text_and_conflicts(
         &self,
         package: &crate::config::PackageConfig,
-        config: &CcgoConfig,
+        deps: &[DependencyConfig],
         resolved: &[ResolvedDep],
         lock_info: &Option<LockInfo>,
         project_dir: &Path,
@@ -275,7 +295,7 @@ impl TreeCommand {
         self.output_text(
             &package.name,
             &package.version,
-            config,
+            deps,
             resolved,
             lock_info,
             project_dir,
@@ -379,7 +399,7 @@ impl TreeCommand {
         &self,
         pkg_name: &str,
         pkg_version: &str,
-        config: &CcgoConfig,
+        deps: &[DependencyConfig],
         _resolved: &[ResolvedDep],
         lock_info: &Option<LockInfo>,
         project_dir: &Path,
@@ -392,13 +412,9 @@ impl TreeCommand {
 
         // Filter dependencies if specific package requested
         let deps_to_show: Vec<_> = if let Some(ref pkg) = self.package {
-            config
-                .dependencies
-                .iter()
-                .filter(|d| &d.name == pkg)
-                .collect()
+            deps.iter().filter(|d| &d.name == pkg).collect()
         } else {
-            config.dependencies.iter().collect()
+            deps.iter().collect()
         };
 
         if deps_to_show.is_empty() {
@@ -617,103 +633,26 @@ impl TreeCommand {
         }
     }
 
-    /// Load CCGO.toml.lock file
-    fn load_lock_file(project_dir: &Path) -> Result<LockInfo> {
-        let lock_path = project_dir.join("CCGO.toml.lock");
-        if !lock_path.exists() {
-            bail!("CCGO.toml.lock not found. Run 'ccgo fetch' first.");
-        }
+    /// Load lock info from `CCGO.lock`, filtered to the selected overlay variants.
+    fn load_lock_file(project_dir: &Path, effective: &EffectiveDependencies) -> Result<LockInfo> {
+        let lockfile = Lockfile::load(project_dir)?.ok_or_else(|| {
+            anyhow::anyhow!("{} not found. Run 'ccgo fetch' first.", LOCKFILE_NAME)
+        })?;
 
-        let content = fs::read_to_string(&lock_path).context("Failed to read CCGO.toml.lock")?;
-
-        // Parse the lock file
+        let deps_dir = effective.deps_dir(project_dir);
         let mut dependencies = HashMap::new();
-
-        // Simple TOML parsing - look for [dependencies.xxx] sections
-        let lines: Vec<&str> = content.lines().collect();
-        let mut i = 0;
-        while i < lines.len() {
-            let line = lines[i].trim();
-
-            // Look for [dependencies.xxx]
-            if let Some(dep_name) = Self::parse_dependency_section_header(line) {
-                if let Some((dep, next_i)) = Self::parse_dependency_section(&lines, i + 1) {
-                    dependencies.insert(dep_name, dep);
-                    i = next_i;
-                    continue;
-                }
-            }
-            i += 1;
+        for pkg in lockfile.packages_for_variants(&effective.overlay_variants) {
+            dependencies.insert(
+                pkg.name.clone(),
+                LockedDep {
+                    version: pkg.version.clone(),
+                    source: pkg.source.clone(),
+                    install_path: deps_dir.join(&pkg.name).to_string_lossy().to_string(),
+                },
+            );
         }
 
         Ok(LockInfo { dependencies })
-    }
-
-    /// Parse a dependency section header like [dependencies.xxx]
-    fn parse_dependency_section_header(line: &str) -> Option<String> {
-        if line.starts_with("[dependencies.") && line.ends_with(']') {
-            let dep_name = line
-                .trim_start_matches("[dependencies.")
-                .trim_end_matches(']')
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .to_string();
-
-            if !dep_name.is_empty() && dep_name != "git" {
-                return Some(dep_name);
-            }
-        }
-        None
-    }
-
-    /// Parse a single dependency section and return the LockedDep and next line index
-    fn parse_dependency_section(lines: &[&str], start_i: usize) -> Option<(LockedDep, usize)> {
-        let mut version = String::new();
-        let mut source = String::new();
-        let mut install_path = String::new();
-        let mut i = start_i;
-
-        while i < lines.len() {
-            let field_line = lines[i].trim();
-
-            if field_line.is_empty() || field_line.starts_with('#') {
-                i += 1;
-                continue;
-            }
-
-            if field_line.starts_with('[') {
-                // Next section
-                break;
-            }
-
-            if let Some((key, value)) = field_line.split_once('=') {
-                let key = key.trim();
-                let value = value.trim().trim_matches('"');
-
-                match key {
-                    "version" => version = value.to_string(),
-                    "source" => source = value.to_string(),
-                    "install_path" => install_path = value.to_string(),
-                    _ => {}
-                }
-            }
-
-            i += 1;
-        }
-
-        if !version.is_empty() && !install_path.is_empty() {
-            Some((
-                LockedDep {
-                    version,
-                    source,
-                    install_path,
-                },
-                i,
-            ))
-        } else {
-            None
-        }
     }
 
     // ========================================================================
@@ -724,7 +663,6 @@ impl TreeCommand {
         &self,
         pkg_name: &str,
         pkg_version: &str,
-        _config: &CcgoConfig,
         resolved: &[ResolvedDep],
     ) -> Result<()> {
         let conflicts = if self.conflicts {
@@ -771,7 +709,6 @@ impl TreeCommand {
         &self,
         pkg_name: &str,
         pkg_version: &str,
-        _config: &CcgoConfig,
         resolved: &[ResolvedDep],
     ) -> Result<()> {
         println!("digraph dependencies {{");
@@ -858,7 +795,13 @@ impl TreeCommand {
     // Invert (Reverse Dependencies)
     // ========================================================================
 
-    fn execute_invert(&self, target: &str, config: &CcgoConfig, project_dir: &Path) -> Result<()> {
+    fn execute_invert(
+        &self,
+        target: &str,
+        config: &CcgoConfig,
+        effective: &EffectiveDependencies,
+        project_dir: &Path,
+    ) -> Result<()> {
         println!("{}", "=".repeat(80));
         println!("CCGO Tree - Reverse Dependencies for '{}'", target);
         println!("{}", "=".repeat(80));
@@ -868,11 +811,11 @@ impl TreeCommand {
 
         // Build reverse dependency map
         let mut reverse_deps: HashMap<String, Vec<String>> = HashMap::new();
-        let lock_info = Self::load_lock_file(project_dir).ok();
+        let lock_info = Self::load_lock_file(project_dir, effective).ok();
 
         self.build_reverse_map(
             &package.name,
-            &config.dependencies,
+            &effective.deps,
             &mut reverse_deps,
             &lock_info,
             project_dir,
@@ -1094,7 +1037,69 @@ mod tests {
             duplicates: false,
             invert: None,
             conflicts: false,
+            variant: vec![],
         }
+    }
+
+    #[test]
+    fn effective_deps_uses_selected_variant() {
+        let cfg = CcgoConfig::parse(
+            r#"
+[package]
+name = "probe"
+version = "1.0.0"
+
+[[dependencies]]
+name = "a"
+version = "1.0.0"
+
+[[variants.oversea.dependencies]]
+name = "a"
+version = "2.0.0"
+"#,
+        )
+        .unwrap();
+
+        let mut cmd = create_test_command();
+        cmd.variant = vec!["oversea".to_string()];
+        let eff = cmd.effective_deps(&cfg).unwrap();
+        assert_eq!(eff.overlay_variants, vec!["oversea".to_string()]);
+        assert_eq!(eff.deps[0].version, "2.0.0");
+
+        // Base selection stays on the base version.
+        let base_cmd = create_test_command();
+        let base = base_cmd.effective_deps(&cfg).unwrap();
+        assert!(base.overlay_variants.is_empty());
+        assert_eq!(base.deps[0].version, "1.0.0");
+    }
+
+    #[test]
+    fn load_lock_file_filters_by_overlay_variants() {
+        let temp = tempfile::tempdir().unwrap();
+        let lock_path = temp.path().join(LOCKFILE_NAME);
+        std::fs::write(
+            &lock_path,
+            "version = 2\n\n\
+             [[package]]\nname = \"lib\"\nversion = \"1.0.0\"\nsource = \"registry+lib@1.0.0\"\n\n\
+             [[package]]\nname = \"lib\"\nversion = \"2.0.0\"\nsource = \"registry+lib@2.0.0\"\nvariants = [\"oversea\"]\n",
+        )
+        .unwrap();
+
+        let oversea = EffectiveDependencies {
+            overlay_variants: vec!["oversea".to_string()],
+            deps: vec![],
+        };
+        let info = TreeCommand::load_lock_file(temp.path(), &oversea).unwrap();
+        assert_eq!(info.dependencies.len(), 1);
+        assert_eq!(info.dependencies["lib"].version, "2.0.0");
+
+        let base = EffectiveDependencies {
+            overlay_variants: vec![],
+            deps: vec![],
+        };
+        let info = TreeCommand::load_lock_file(temp.path(), &base).unwrap();
+        assert_eq!(info.dependencies.len(), 1);
+        assert_eq!(info.dependencies["lib"].version, "1.0.0");
     }
 
     #[test]
