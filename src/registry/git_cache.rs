@@ -50,7 +50,7 @@ pub fn installed_path(
     version: &str,
     lockfile: Option<&crate::lockfile::Lockfile>,
 ) -> Result<Option<PathBuf>> {
-    let Some(locked) = lockfile.and_then(|lock| lock.get_package(spec.name)) else {
+    let Some(locked) = lockfile.and_then(|lock| lock.get_package(spec.name, &[])) else {
         return Ok(None);
     };
     let (kind, url) = locked.parse_source();

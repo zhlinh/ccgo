@@ -35,7 +35,7 @@ mod write;
 pub const LOCKFILE_NAME: &str = "CCGO.lock";
 
 /// Current lockfile format version
-pub const LOCKFILE_VERSION: u32 = 1;
+pub const LOCKFILE_VERSION: u32 = 2;
 
 /// The complete lockfile structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +69,10 @@ pub struct LockfileMetadata {
 pub struct LockedPackage {
     /// Package name
     pub name: String,
+
+    /// Variants this package entry is scoped to (empty = base dependency set)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
 
     /// Exact version (resolved from version requirement)
     pub version: String,
@@ -216,6 +220,15 @@ impl Lockfile {
             content.push_str(&format!("version = \"{}\"\n", package.version));
             content.push_str(&format!("source = \"{}\"\n", package.source));
 
+            if !package.variants.is_empty() {
+                let variants: Vec<String> = package
+                    .variants
+                    .iter()
+                    .map(|v| format!("\"{}\"", v))
+                    .collect();
+                content.push_str(&format!("variants = [{}]\n", variants.join(", ")));
+            }
+
             if let Some(ref checksum) = package.checksum {
                 content.push_str(&format!("checksum = \"{}\"\n", checksum));
             }
@@ -269,21 +282,39 @@ impl Lockfile {
         Ok(())
     }
 
-    /// Get a locked package by name
-    pub fn get_package(&self, name: &str) -> Option<&LockedPackage> {
-        self.packages.iter().find(|p| p.name == name)
+    /// Get a locked package by name and variant scope
+    pub fn get_package(&self, name: &str, variants: &[String]) -> Option<&LockedPackage> {
+        self.packages
+            .iter()
+            .find(|p| p.name == name && p.variants.as_slice() == variants)
+    }
+
+    /// Return every locked package scoped to the given variants
+    pub fn packages_for_variants(&self, variants: &[String]) -> Vec<&LockedPackage> {
+        self.packages
+            .iter()
+            .filter(|p| p.variants.as_slice() == variants)
+            .collect()
     }
 
     /// Add or update a package in the lockfile
     pub fn upsert_package(&mut self, package: LockedPackage) {
-        if let Some(existing) = self.packages.iter_mut().find(|p| p.name == package.name) {
+        if let Some(existing) = self
+            .packages
+            .iter_mut()
+            .find(|p| p.name == package.name && p.variants == package.variants)
+        {
             *existing = package;
         } else {
             self.packages.push(package);
         }
 
-        // Keep packages sorted by name for deterministic output
-        self.packages.sort_by(|a, b| a.name.cmp(&b.name));
+        // Keep packages sorted by (variants, name) for deterministic output
+        self.packages.sort_by(|a, b| {
+            a.variants
+                .cmp(&b.variants)
+                .then_with(|| a.name.cmp(&b.name))
+        });
     }
 
     /// Update metadata timestamp
@@ -292,17 +323,22 @@ impl Lockfile {
         self.metadata.ccgo_version = Some(env!("CARGO_PKG_VERSION").to_string());
     }
 
-    /// Build a map of package name to locked package for quick lookup
-    pub fn packages_map(&self) -> HashMap<&str, &LockedPackage> {
-        self.packages.iter().map(|p| (p.name.as_str(), p)).collect()
-    }
-
     /// Check if lockfile is outdated compared to CCGO.toml
     ///
     /// Returns list of dependencies that are in CCGO.toml but not in lockfile,
-    /// or have different version requirements.
-    pub fn check_outdated(&self, config_deps: &[crate::config::DependencyConfig]) -> Vec<String> {
-        let locked_map = self.packages_map();
+    /// or have different version requirements. Only packages scoped to the
+    /// given `variants` are considered.
+    pub fn check_outdated(
+        &self,
+        config_deps: &[crate::config::DependencyConfig],
+        variants: &[String],
+    ) -> Vec<String> {
+        let locked_map: HashMap<&str, &LockedPackage> = self
+            .packages
+            .iter()
+            .filter(|p| p.variants.as_slice() == variants)
+            .map(|p| (p.name.as_str(), p))
+            .collect();
         let mut outdated = Vec::new();
 
         for dep in config_deps {
@@ -404,6 +440,7 @@ mod tests {
         let mut lockfile = Lockfile::new();
         lockfile.upsert_package(LockedPackage {
             name: "fmt".to_string(),
+            variants: vec![],
             version: "10.2.1".to_string(),
             source: "git+https://github.com/fmtlib/fmt.git#abc123".to_string(),
             checksum: Some("sha256:test".to_string()),
@@ -435,6 +472,7 @@ mod tests {
         let mut lockfile = Lockfile::new();
         lockfile.upsert_package(LockedPackage {
             name: "test".to_string(),
+            variants: vec![],
             version: "1.0.0".to_string(),
             source: "path+./test".to_string(),
             checksum: None,
@@ -444,14 +482,15 @@ mod tests {
             patch: None,
         });
 
-        assert!(lockfile.get_package("test").is_some());
-        assert!(lockfile.get_package("other").is_none());
+        assert!(lockfile.get_package("test", &[]).is_some());
+        assert!(lockfile.get_package("other", &[]).is_none());
     }
 
     #[test]
     fn test_source_parsing() {
         let git_pkg = LockedPackage {
             name: "test".to_string(),
+            variants: vec![],
             version: "1.0.0".to_string(),
             source: "git+https://github.com/test/test.git#abc123".to_string(),
             checksum: None,
@@ -466,6 +505,7 @@ mod tests {
 
         let path_pkg = LockedPackage {
             name: "local".to_string(),
+            variants: vec![],
             version: "1.0.0".to_string(),
             source: "path+../local".to_string(),
             checksum: None,
@@ -483,6 +523,7 @@ mod tests {
     fn locked_package_round_trip_for_registry_source() {
         let pkg = LockedPackage {
             name: "leaf".into(),
+            variants: vec![],
             version: "1.0.0".into(),
             source: "registry+git@example.com:my/index.git".into(),
             checksum: Some("sha256:abc123".into()),
@@ -501,5 +542,143 @@ mod tests {
         let (kind, url) = parsed.parse_source();
         assert_eq!(kind, SourceType::Registry);
         assert_eq!(url, "git@example.com:my/index.git");
+    }
+
+    fn package(name: &str, version: &str, variants: &[&str]) -> LockedPackage {
+        LockedPackage {
+            name: name.to_string(),
+            variants: variants.iter().map(|v| v.to_string()).collect(),
+            version: version.to_string(),
+            source: format!("registry+{name}@{version}"),
+            checksum: None,
+            dependencies: vec![],
+            git: None,
+            installed_at: None,
+            patch: None,
+        }
+    }
+
+    fn dep(name: &str, version: &str) -> crate::config::DependencyConfig {
+        crate::config::DependencyConfig {
+            name: name.to_string(),
+            version: version.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn v1_lockfile_loads_as_base_variant() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(LOCKFILE_NAME);
+        std::fs::write(
+            &path,
+            "version = 1\n\n[[package]]\nname = \"x\"\nversion = \"1.0.0\"\nsource = \"registry+x@1.0.0\"\n",
+        )
+        .unwrap();
+
+        let lockfile = Lockfile::load_from(&path)
+            .unwrap()
+            .expect("v1 lockfile should load");
+        assert_eq!(lockfile.version, 1);
+        assert!(lockfile.get_package("x", &[]).is_some());
+        assert!(lockfile
+            .get_package("x", &["oversea".to_string()])
+            .is_none());
+        assert!(lockfile
+            .check_outdated(&[dep("x", "1.0.0")], &[])
+            .is_empty());
+    }
+
+    #[test]
+    fn variant_scoped_upsert_roundtrip_and_lookup() {
+        let mut lockfile = Lockfile::new();
+        lockfile.upsert_package(package("x", "1.0.0", &[]));
+        lockfile.upsert_package(package("x", "2.0.0", &["oversea"]));
+        assert_eq!(lockfile.packages.len(), 2);
+
+        assert_eq!(lockfile.get_package("x", &[]).unwrap().version, "1.0.0");
+        assert_eq!(
+            lockfile
+                .get_package("x", &["oversea".to_string()])
+                .unwrap()
+                .version,
+            "2.0.0"
+        );
+        assert!(lockfile.get_package("x", &["other".to_string()]).is_none());
+
+        // packages_for_variants filters
+        let base: Vec<&str> = lockfile
+            .packages_for_variants(&[])
+            .iter()
+            .map(|p| p.version.as_str())
+            .collect();
+        assert_eq!(base, vec!["1.0.0"]);
+        let oversea: Vec<&str> = lockfile
+            .packages_for_variants(&["oversea".to_string()])
+            .iter()
+            .map(|p| p.version.as_str())
+            .collect();
+        assert_eq!(oversea, vec!["2.0.0"]);
+
+        // check_outdated checks only the variant-scoped entry
+        assert!(lockfile
+            .check_outdated(&[dep("x", "2.0.0")], &["oversea".to_string()])
+            .is_empty());
+        assert_eq!(
+            lockfile.check_outdated(&[dep("x", "1.0.0")], &["oversea".to_string()]),
+            vec!["x".to_string()]
+        );
+
+        // Save and load back; both entries survive and remain distinguishable
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(LOCKFILE_NAME);
+        lockfile.save_to(&path).unwrap();
+        let loaded = Lockfile::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.packages.len(), 2);
+        assert_eq!(loaded.get_package("x", &[]).unwrap().version, "1.0.0");
+        assert_eq!(
+            loaded
+                .get_package("x", &["oversea".to_string()])
+                .unwrap()
+                .version,
+            "2.0.0"
+        );
+    }
+
+    #[test]
+    fn save_writes_v2_and_variants_only_on_variant_package() {
+        let mut lockfile = Lockfile::new();
+        lockfile.upsert_package(package("base", "1.0.0", &[]));
+        lockfile.upsert_package(package("spdlog", "1.12.0", &["oversea"]));
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(LOCKFILE_NAME);
+        lockfile.save_to(&path).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+
+        assert!(content.contains("version = 2"), "got: {content}");
+        assert!(
+            content.contains("variants = [\"oversea\"]"),
+            "got: {content}"
+        );
+        // The base package must not emit a `variants` line.
+        assert_eq!(content.matches("variants =").count(), 1, "got: {content}");
+    }
+
+    #[test]
+    fn newer_lockfile_version_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(LOCKFILE_NAME);
+        std::fs::write(
+            &path,
+            "version = 3\n\n[[package]]\nname = \"x\"\nversion = \"1.0.0\"\nsource = \"registry+x@1.0.0\"\n",
+        )
+        .unwrap();
+
+        let err = Lockfile::load_from(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("newer than supported version"),
+            "got: {err}"
+        );
     }
 }

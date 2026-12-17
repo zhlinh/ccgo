@@ -321,7 +321,7 @@ impl FetchCommand {
         for dep in deps_to_install {
             // Show locked version if available
             if let Some(lockfile) = existing_lockfile {
-                if let Some(locked) = lockfile.get_package(&dep.name) {
+                if let Some(locked) = lockfile.get_package(&dep.name, &[]) {
                     println!("  - {} (locked: {})", dep.name, locked.version);
                     continue;
                 }
@@ -441,7 +441,7 @@ impl FetchCommand {
         // Check for outdated dependencies in locked mode
         if self.locked {
             if let Some(lockfile) = existing_lockfile {
-                let outdated = lockfile.check_outdated(dependencies);
+                let outdated = lockfile.check_outdated(dependencies, &[]);
                 if !outdated.is_empty() {
                     bail!(
                         "Dependencies have changed since lockfile was generated.\n\
@@ -515,7 +515,7 @@ impl FetchCommand {
         let mut failed_count = 0;
         for dep in deps_to_process {
             // Get locked info if available
-            let locked_pkg = lockfile.get_package(&dep.name).cloned();
+            let locked_pkg = lockfile.get_package(&dep.name, &[]).cloned();
 
             match self.install_dependency(dep, context, locked_pkg.as_ref()) {
                 Ok(locked_package) => {
@@ -597,6 +597,7 @@ impl FetchCommand {
             // Return a locked package entry for vendored dependency
             return Ok(Some(LockedPackage {
                 name: dep.name.clone(),
+                variants: vec![],
                 version: dep.version.clone(),
                 source: format!("vendor+{}", dep.name),
                 checksum: None,
@@ -627,6 +628,7 @@ impl FetchCommand {
             // Return a basic locked package for already installed deps
             return Ok(Some(LockedPackage {
                 name: dep.name.clone(),
+                variants: vec![],
                 version: dep.version.clone(),
                 source: Self::build_source_string(dep),
                 checksum: None,
@@ -826,6 +828,7 @@ impl FetchCommand {
 
         Ok(LockedPackage {
             name: dep_name.to_string(),
+            variants: vec![],
             version: resolved_version,
             source: format!("path+{}", path),
             checksum: None,
@@ -877,6 +880,7 @@ impl FetchCommand {
 
         Ok(LockedPackage {
             name: dep_name.to_string(),
+            variants: vec![],
             version: version.to_string(),
             source: format!("packages+{}@{}", dep_name, version),
             checksum: None,
@@ -942,6 +946,7 @@ impl FetchCommand {
 
         Ok(LockedPackage {
             name: dep_name.to_string(),
+            variants: vec![],
             version: version.to_string(),
             source: format!("zip+{}", zip_source),
             checksum: None,
@@ -1101,6 +1106,7 @@ impl FetchCommand {
 
         Ok(LockedPackage {
             name: dep.name.clone(),
+            variants: vec![],
             version: resolved.version_entry.version.clone(),
             source: format!("registry+{}", resolved.registry_url),
             checksum: Some(format!("sha256:{:x}", Sha256::digest(&bytes))),
@@ -1353,6 +1359,7 @@ impl FetchCommand {
 
         Ok(LockedPackage {
             name: dep_name.to_string(),
+            variants: vec![],
             version: resolved_version,
             source: format!("git+{}#{}", git_url, revision),
             checksum: None,
