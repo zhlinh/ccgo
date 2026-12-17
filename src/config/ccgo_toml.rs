@@ -1038,6 +1038,12 @@ pub struct KmpSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct BuildConfig {
+    /// Native build backend; existing projects default to CMake.
+    #[serde(default)]
+    pub backend: BuildBackend,
+
+    pub bazel: Option<BazelConfig>,
+
     /// Enable parallel builds
     #[serde(default)]
     pub parallel: bool,
@@ -1118,6 +1124,27 @@ pub struct BuildConfig {
     /// The configured name is automatically added to `.gitignore` and IDE
     /// exclude lists alongside `.ccgo`.
     pub build_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildBackend {
+    #[default]
+    Cmake,
+    Bazel,
+}
+
+/// Settings for an existing Bazel workspace. Dependency rules remain project-owned.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BazelConfig {
+    pub targets: Vec<String>,
+    /// Executable name or path, e.g. "bazelisk". Defaults to "bazel".
+    pub executable: Option<String>,
+    #[serde(default)]
+    pub startup_arguments: Vec<String>,
+    #[serde(default)]
+    pub arguments: Vec<String>,
 }
 
 /// User-configurable CMake flags for a build or platform section.

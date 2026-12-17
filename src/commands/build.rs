@@ -865,6 +865,23 @@ impl BuildCommand {
         package: &crate::config::PackageConfig,
         verbose: bool,
     ) -> Result<Vec<BuildResult>> {
+        if crate::builder::bazel::is_enabled(&ctx.config) {
+            let results = self.execute_build_by_target(ctx)?;
+            Self::print_results(
+                &package.name,
+                &package.version,
+                &self.target.to_string(),
+                &ctx.project_root,
+                &results,
+                verbose,
+                self.analytics,
+                None,
+                ctx.jobs(),
+                "",
+                None,
+            );
+            return Ok(results);
+        }
         if let Some(cmake_dir) = ctx.ccgo_cmake_dir() {
             if verbose {
                 eprintln!("Using CCGO cmake directory: {}", cmake_dir.display());
@@ -941,6 +958,7 @@ impl BuildCommand {
         }
 
         let config = CcgoConfig::load()?;
+        self.validate_backend(&config)?;
         let project_root = current_dir;
         let package = config.require_package()?.clone();
         self.initialize_performance_report(&project_root, &config, &mut command_timer);
@@ -1094,8 +1112,25 @@ impl BuildCommand {
         Ok(())
     }
 
-    /// Execute build based on target
+    /// Reject unsupported backend options before fetching dependencies or building.
+    fn validate_backend(&self, config: &CcgoConfig) -> Result<()> {
+        if !crate::builder::bazel::is_enabled(config) {
+            return Ok(());
+        }
+        if self.should_use_docker(&self.target) {
+            bail!("Bazel backend currently supports native builds only; Docker is unsupported");
+        }
+        if self.ide_project || self.profile.is_some() || self.asan || self.tsan {
+            bail!("Bazel backend does not support IDE generation or ccgo profiles/sanitizers; use build.bazel.arguments");
+        }
+        crate::builder::bazel::validate(config, &self.create_build_options(false)?)
+    }
+
+    /// Execute build based on target and configured backend.
     fn execute_build_by_target(&self, ctx: &BuildContext) -> Result<Vec<BuildResult>> {
+        if crate::builder::bazel::is_enabled(&ctx.config) {
+            return Ok(vec![crate::builder::bazel::build(ctx)?]);
+        }
         match self.target {
             BuildTarget::All => build_all(ctx),
             BuildTarget::Apple => build_apple(ctx),
@@ -1139,6 +1174,7 @@ impl BuildCommand {
         let member_path = workspace_root.join(&member.name);
         let config_path = member_path.join("CCGO.toml");
         let config = CcgoConfig::load_from(&config_path)?;
+        self.validate_backend(&config)?;
         let package = config.require_package()?.clone();
 
         if !self.no_fetch {
@@ -1154,7 +1190,9 @@ impl BuildCommand {
         );
         let ctx = BuildContext::new(member_path.clone(), config, options);
 
-        let cache = if ctx.options.use_docker {
+        let cache = if crate::builder::bazel::is_enabled(&ctx.config) {
+            None
+        } else if ctx.options.use_docker {
             ctx.compiler_cache().ok().flatten()
         } else {
             ctx.compiler_cache()?

@@ -19,6 +19,55 @@ A cross-platform C++ build system designed to simplify and accelerate multi-plat
 - ✅ Environment dependency checking
 - 🧹 Smart build artifact cleaning
 
+## Bazel Backend (Host Builds)
+
+Existing Bazel workspaces can use ccgo to build and package C/C++ libraries on
+macOS and Linux. CMake remains the default backend. Keep `MODULE.bazel` (or
+`WORKSPACE.bazel` / `WORKSPACE`) and your `BUILD.bazel` files at the project root,
+alongside `CCGO.toml`:
+
+```toml
+[build]
+backend = "bazel"
+
+[build.bazel]
+targets = ["//src:mylib"]
+# executable = "bazelisk"          # default: bazel
+# startup_arguments = ["--batch"]
+# arguments = ["--config=local", "--define=MY_OPTION=1"]
+```
+
+```sh
+ccgo build macos --release        # on macOS
+ccgo build linux --release        # on Linux
+```
+
+Install Bazel (or Bazelisk) separately. ccgo maps debug/release to `dbg`/`opt`
+and bounds Bazel's job count using the same CPU budget as other builds. Builds
+use the host architecture; an explicit `--arch` must match it. Bazel workspace
+configuration must select the host toolchain too.
+
+ccgo reads the build event JSON from that invocation, collects `.a`, `.so`, and
+`.dylib` files from the targets' default output groups, and creates its regular
+SDK ZIP with libraries under `lib/<platform>/<static|shared>/<arch>/`. It also
+packages `include/` (or `[include].src`) and the standard SDK metadata. Duplicate
+library filenames within the same archive directory fail rather than overwrite.
+Select targets that expose library files directly; executable-only targets and
+framework/tree outputs are not supported. `--build-as` filters packaged library
+types; the Bazel rules determine which types are built.
+
+This initial backend supports native macOS/Linux builds only. Docker, Apple
+universal/framework packaging, Android/AAR, symbols archives, IDE generation,
+ccgo profiles/sanitizers and CMake-specific configuration are not supported.
+Use `arguments` with `--flag=value` entries for Bazel-specific settings. ccgo
+controls mode, jobs and build event/output download flags.
+
+Bazel dependency rules remain project-owned: ccgo does not yet generate
+`cc_import`, Bzlmod repositories or rules from `CCGO.toml` dependencies. Dependency
+fetching still follows ccgo's normal behavior (skip with `--no-fetch`); downloaded
+dependencies need explicit Bazel rules before they can participate in the build.
+`ccgo test` and `ccgo bench` continue to use the existing CMake workflow.
+
 ## Installation
 
 ```bash

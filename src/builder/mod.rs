@@ -25,6 +25,7 @@
 
 pub mod analytics;
 pub mod archive;
+pub mod bazel;
 pub mod cache;
 pub mod cmake;
 pub mod cmake_templates;
