@@ -156,7 +156,11 @@ fn find_platform_zips(project_dir: &Path, platform: &str, release: bool) -> Vec<
 
 /// Generate a minimal CCGO.toml string to embed at the ZIP root.
 /// Contains [package] metadata and only zip-sourced [[dependencies]].
-fn generate_embedded_ccgo_toml(config_file: &Path) -> Result<String> {
+///
+/// `variants` selects the `[variants.<name>]` dependency overlays so the
+/// embedded config reflects the effective (variant-scoped) dependency set
+/// rather than the base `[[dependencies]]` list.
+fn generate_embedded_ccgo_toml(config_file: &Path, variants: &[String]) -> Result<String> {
     let content = fs::read_to_string(config_file).context("Failed to read CCGO.toml")?;
 
     // Use the full config parser to access dependencies
@@ -177,8 +181,10 @@ fn generate_embedded_ccgo_toml(config_file: &Path) -> Result<String> {
         out.push_str(&format!("description = \"{}\"\n", desc));
     }
 
-    // Only embed zip-sourced transitive deps (skip git/path deps)
-    for dep in &config.dependencies {
+    // Embed only zip-sourced transitive deps (skip git/path deps), from the
+    // effective dependency set for the selected variants.
+    let effective = config.effective_dependencies(variants)?;
+    for dep in &effective.deps {
         if let Some(ref zip) = dep.zip {
             out.push_str(&format!(
                 "\n[[dependencies]]\nname = \"{}\"\nversion = \"{}\"\nzip = \"{}\"\n",
@@ -261,6 +267,7 @@ fn merge_zips(
     project_name: &str,
     version: &str,
     config_file: &Path,
+    variants: &[String],
 ) -> Result<()> {
     println!("\n{}", "=".repeat(80));
     println!("Merging ZIP files into unified SDK");
@@ -304,7 +311,7 @@ fn merge_zips(
     write_merged_zip(&merged_dir, output_zip_path)?;
 
     // Embed CCGO.toml at ZIP root for use as prebuilt dep
-    embed_ccgo_toml(output_zip_path, config_file)?;
+    embed_ccgo_toml(output_zip_path, config_file, variants)?;
 
     let size_mb = fs::metadata(output_zip_path)?.len() as f64 / (1024.0 * 1024.0);
     println!(
@@ -318,7 +325,7 @@ fn merge_zips(
 }
 
 /// Embed CCGO.toml into an existing ZIP file
-fn embed_ccgo_toml(zip_path: &Path, config_file: &Path) -> Result<()> {
+fn embed_ccgo_toml(zip_path: &Path, config_file: &Path, variants: &[String]) -> Result<()> {
     // Read existing zip
     let file = fs::File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
@@ -341,7 +348,7 @@ fn embed_ccgo_toml(zip_path: &Path, config_file: &Path) -> Result<()> {
     }
 
     // Add CCGO.toml
-    match generate_embedded_ccgo_toml(config_file) {
+    match generate_embedded_ccgo_toml(config_file, variants) {
         Ok(toml_content) => {
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
@@ -640,6 +647,14 @@ pub struct PackageCommand {
     /// Push the dist branch to remote after committing
     #[arg(long)]
     pub dist_push: bool,
+
+    /// Variant-scoped dependency overlay (comma-separated)
+    ///
+    /// Selects the `[variants.<name>]` dependency overlay whose effective
+    /// zip-sourced dependencies are embedded into the merged SDK ZIP's
+    /// `CCGO.toml`.
+    #[arg(long, value_delimiter = ',')]
+    pub variant: Vec<String>,
 }
 
 /// Get default platforms to scan
@@ -721,6 +736,7 @@ fn handle_merged_mode(
     version: &str,
     config_file: &Path,
     collected_platforms: &[String],
+    variants: &[String],
 ) -> Result<()> {
     let version_clean = version.strip_prefix('v').unwrap_or(version);
     let sdk_zip_name = format!(
@@ -736,6 +752,7 @@ fn handle_merged_mode(
         project_name,
         version,
         config_file,
+        variants,
     )?;
 
     println!("\n{}", "=".repeat(80));
@@ -946,6 +963,7 @@ impl PackageCommand {
                 &version,
                 &config_file,
                 &artifacts.collected,
+                &self.variant,
             )?;
         } else {
             handle_individual_mode(&artifacts.zip_files, &output_path)?;
@@ -1176,7 +1194,7 @@ git = "https://github.com/example/locallib.git"
         )
         .unwrap();
 
-        let result = generate_embedded_ccgo_toml(&config_path).unwrap();
+        let result = generate_embedded_ccgo_toml(&config_path, &[]).unwrap();
         assert!(result.contains("[package]"));
         assert!(result.contains("name = \"netcomm\""));
         assert!(result.contains("version = \"1.2.3\""));
@@ -1204,8 +1222,43 @@ version = "2.0.0"
         )
         .unwrap();
 
-        let result = generate_embedded_ccgo_toml(&config_path).unwrap();
+        let result = generate_embedded_ccgo_toml(&config_path, &[]).unwrap();
         assert!(result.contains("name = \"standalone\""));
         assert!(!result.contains("[[dependencies]]"));
+    }
+
+    #[test]
+    fn test_generate_embedded_ccgo_toml_uses_effective_variant_deps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("CCGO.toml");
+        fs::write(
+            &config_path,
+            r#"
+[package]
+name = "netcomm"
+version = "1.2.3"
+
+[[dependencies]]
+name = "foundrycomm"
+version = "1.0.0"
+zip = "base.zip"
+
+[[variants.oversea.dependencies]]
+name = "foundrycomm"
+version = "1.0.0"
+zip = "oversea.zip"
+"#,
+        )
+        .unwrap();
+
+        // Selected variant replaces the zip-sourced dependency.
+        let oversea = generate_embedded_ccgo_toml(&config_path, &["oversea".to_string()]).unwrap();
+        assert!(oversea.contains("oversea.zip"));
+        assert!(!oversea.contains("base.zip"));
+
+        // Default selection returns the base dependency set.
+        let base = generate_embedded_ccgo_toml(&config_path, &[]).unwrap();
+        assert!(base.contains("base.zip"));
+        assert!(!base.contains("oversea.zip"));
     }
 }

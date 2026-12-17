@@ -49,6 +49,20 @@ pub fn validate(config: &CcgoConfig, options: &BuildOptions) -> Result<()> {
     {
         bail!("Bazel backend does not support Docker, IDE generation or ccgo profiles/sanitizers");
     }
+    // Variant dependency overlays swap in a different effective dependency set
+    // that Bazel has no mapping for; rejecting early avoids silently reading
+    // the base dependencies for a variant-selected build.
+    if !options.variants.is_empty() {
+        let effective = config.effective_dependencies(&options.variants)?;
+        if !effective.overlay_variants.is_empty() {
+            bail!(
+                "Bazel backend does not support variant dependency overlays; \
+                 selected variants {:?} change the effective dependency set. \
+                 Configure Bazel rules directly instead of --variant.",
+                effective.overlay_variants
+            );
+        }
+    }
     if !options.features.is_empty()
         || options.all_features
         || !options.use_default_features
@@ -349,6 +363,48 @@ targets = ["//:demo"]
                 .arguments = vec![arg.into()];
             assert!(validate(&config, &options).is_err(), "{arg}");
         }
+    }
+
+    #[test]
+    fn bazel_rejects_variant_dependency_overlays() {
+        let config: CcgoConfig = toml::from_str(
+            r#"
+[package]
+name = "demo"
+version = "1.0.0"
+[build]
+backend = "bazel"
+[build.bazel]
+targets = ["//:demo"]
+[[dependencies]]
+name = "base"
+version = "1.0.0"
+zip = "base.zip"
+[[variants.oversea.dependencies]]
+name = "extra"
+version = "1.0.0"
+zip = "extra.zip"
+"#,
+        )
+        .unwrap();
+        let mut options = BuildOptions::default();
+        options.target = if cfg!(target_os = "macos") {
+            BuildTarget::Macos
+        } else {
+            BuildTarget::Linux
+        };
+
+        // A selected variant that carries a dependency overlay must be rejected.
+        options.variants = vec!["oversea".into()];
+        let err = validate(&config, &options).unwrap_err();
+        assert!(
+            err.to_string().contains("variant"),
+            "unexpected error: {err}"
+        );
+
+        // No variants (or variants without an overlay) remain valid.
+        options.variants.clear();
+        validate(&config, &options).unwrap();
     }
 
     #[test]

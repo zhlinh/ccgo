@@ -76,8 +76,14 @@ fn validate_options(options: &RunCommand, name: &str) -> Result<()> {
     {
         bail!("App name must contain only letters, digits, '-', '_' or '.'");
     }
-    if !options.features.is_empty() || options.all_features || options.no_default_features {
-        bail!("--app does not use ccgo feature flags; configure app build_args/run_args instead");
+    if !options.features.is_empty()
+        || options.all_features
+        || options.no_default_features
+        || !options.variant.is_empty()
+    {
+        bail!(
+            "--app does not use ccgo feature/variant flags; configure app build_args/run_args instead"
+        );
     }
     Ok(())
 }

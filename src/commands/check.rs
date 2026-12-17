@@ -31,6 +31,13 @@ pub struct CheckCommand {
     /// Enable all available features
     #[arg(long)]
     pub all_features: bool,
+
+    /// Variant-scoped dependency overlay (comma-separated)
+    ///
+    /// Selects the `[variants.<name>]` dependency overlay used for the
+    /// effective dependency/vendor roots and merged variant features.
+    #[arg(long, value_delimiter = ',')]
+    pub variant: Vec<String>,
 }
 
 impl CheckCommand {
@@ -61,6 +68,7 @@ impl CheckCommand {
             verbose,
             dev: false,
             features: self.features.clone(),
+            variants: self.variant.clone(),
             use_default_features: !self.no_default_features,
             all_features: self.all_features,
             cache: Some("none".to_string()),
@@ -139,5 +147,35 @@ impl CheckCommand {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_variant_flag() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            cmd: CheckCommand,
+        }
+
+        let parsed = <Args as clap::Parser>::try_parse_from([
+            "ccgo",
+            "--variant",
+            "oversea",
+            "--variant",
+            "flavor",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.cmd.variant,
+            vec!["oversea".to_string(), "flavor".to_string()]
+        );
+
+        let parsed = <Args as clap::Parser>::try_parse_from(["ccgo"]).unwrap();
+        assert!(parsed.cmd.variant.is_empty());
     }
 }

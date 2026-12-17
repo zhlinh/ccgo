@@ -455,9 +455,10 @@ pub struct BuildCommand {
     #[arg(long, short = 'F', value_delimiter = ',')]
     pub features: Vec<String>,
 
-    /// Archive name variants (comma-separated)
+    /// Variant-scoped build flavor (comma-separated).
     ///
-    /// Appended to the archive file name, uppercased. `--features` does not
+    /// Selects the `[variants.<name>]` dependency overlay for this build and,
+    /// uppercased, is appended to the archive file name. `--features` does not
     /// affect the name; pass the flavor explicitly here.
     ///
     /// Example: --variant oversea  ->  NAME_ANDROID_SDK-1.0.0-OVERSEA.zip

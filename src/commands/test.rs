@@ -129,6 +129,13 @@ pub struct TestCommand {
     /// Output: `ccgo_build/{mode}[-{profile}]-tsan/`. Mutually exclusive with `--asan`.
     #[arg(long, conflicts_with = "asan")]
     pub tsan: bool,
+
+    /// Variant-scoped dependency overlay (comma-separated)
+    ///
+    /// Selects the `[variants.<name>]` dependency overlay used when fetching
+    /// and building test dependencies, and merges the variant's features.
+    #[arg(long, value_delimiter = ',')]
+    pub variant: Vec<String>,
 }
 
 impl TestCommand {
@@ -161,7 +168,7 @@ impl TestCommand {
         if self.no_fetch || self.list || (self.run_only && !self.ide_project) {
             return Ok(());
         }
-        crate::commands::fetch::auto_fetch_if_needed(project_root, config, &[], verbose)
+        crate::commands::fetch::auto_fetch_if_needed(project_root, config, &self.variant, verbose)
     }
 
     pub fn execute(self, verbose: bool) -> Result<()> {
@@ -195,6 +202,7 @@ impl TestCommand {
             verbose,
             dev: false,
             features: vec![],
+            variants: self.variant.clone(),
             use_default_features: true,
             all_features: false,
             cache: Some("auto".to_string()),
@@ -425,5 +433,30 @@ impl TestCommand {
                 Ok(()) // Don't fail the test run
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_variant_flag() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            cmd: TestCommand,
+        }
+
+        let parsed =
+            <Args as clap::Parser>::try_parse_from(["ccgo", "--variant", "oversea,flavor"])
+                .unwrap();
+        assert_eq!(
+            parsed.cmd.variant,
+            vec!["oversea".to_string(), "flavor".to_string()]
+        );
+
+        let parsed = <Args as clap::Parser>::try_parse_from(["ccgo"]).unwrap();
+        assert!(parsed.cmd.variant.is_empty());
     }
 }

@@ -152,6 +152,7 @@ impl InstallCommand {
             dist_branch: None,
             dist: false,
             dist_push: false,
+            variant: Vec::new(),
         }
         .execute(verbose)
     }
@@ -605,6 +606,7 @@ fn build_install_binary(
         features: Vec::new(),
         no_default_features: false,
         all_features: false,
+        variant: Vec::new(),
         args: Vec::new(),
     };
     // Ensure the build runs from project root so relative paths resolve.

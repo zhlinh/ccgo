@@ -56,6 +56,13 @@ pub struct RunCommand {
     #[arg(long)]
     pub all_features: bool,
 
+    /// Variant-scoped dependency overlay (comma-separated)
+    ///
+    /// Accepted for CLI parity with the other build commands. The standalone
+    /// run CMake path does not consume ccgo dependencies; `--app` rejects it.
+    #[arg(long, value_delimiter = ',')]
+    pub variant: Vec<String>,
+
     /// Arguments for the executable, or Flutter/Tauri CLI options with --app
     #[arg(last = true)]
     pub args: Vec<String>,
@@ -312,5 +319,26 @@ endif()
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_variant_flag() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            cmd: RunCommand,
+        }
+
+        let parsed =
+            <Args as clap::Parser>::try_parse_from(["ccgo", "--variant", "oversea"]).unwrap();
+        assert_eq!(parsed.cmd.variant, vec!["oversea".to_string()]);
+
+        let parsed = <Args as clap::Parser>::try_parse_from(["ccgo"]).unwrap();
+        assert!(parsed.cmd.variant.is_empty());
     }
 }
