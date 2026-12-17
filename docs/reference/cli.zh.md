@@ -379,6 +379,9 @@ ccgo bench [OPTIONS] [PLATFORM]
 |--------|-------------|
 | `--filter <PATTERN>` | 运行匹配模式的基准测试 |
 | `--baseline <NAME>` | 保存/比较基线 |
+| `--no-fetch` | 跳过构建前自动获取缺失的项目依赖 |
+
+构建基准测试前，ccgo 会检查 `CCGO.toml` 声明的依赖，并对缺失依赖执行与 `ccgo build` 相同的自动 fetch（变体感知：`--variant` 会拉取到该覆盖层的依赖根目录）；获取失败时在 CMake configure 之前终止。`--no-fetch`、保存运行列表（`--list-runs`）以及未带 `--ide-project` 的 `--run-only` 会跳过该步骤。
 
 ### 示例
 
@@ -910,6 +913,9 @@ ccgo check [OPTIONS] [PLATFORM]
 | 选项 | 描述 |
 |--------|-------------|
 | `--verbose` | 显示详细的检查结果 |
+| `--no-fetch` | 跳过构建前自动获取缺失的项目依赖 |
+
+检查前，ccgo 会获取 `CCGO.toml` 中声明但缺失的依赖（变体感知：`--variant` 会拉取到该覆盖层的依赖根目录），与 `ccgo build`/`ccgo test` 一致；获取失败时在 CMake configure 之前终止。可在离线或已准备好依赖的 CI 环境中使用 `--no-fetch` 跳过该步骤。
 
 ### 示例
 

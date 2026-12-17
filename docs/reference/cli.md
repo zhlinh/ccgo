@@ -379,6 +379,9 @@ ccgo bench [OPTIONS] [PLATFORM]
 |--------|-------------|
 | `--filter <PATTERN>` | Run benchmarks matching pattern |
 | `--baseline <NAME>` | Save/compare against baseline |
+| `--no-fetch` | Skip automatic fetching of missing project dependencies |
+
+Before building benchmarks, ccgo checks dependencies declared in `CCGO.toml` and uses the same automatic fetch as `ccgo build` for missing dependencies (variant-aware, so `--variant` fetches into the overlay's dependency root). Fetch failures stop execution before CMake configure. This is skipped for `--no-fetch`, saved-run listing (`--list-runs`), and `--run-only` without `--ide-project`.
 
 ### Examples
 
@@ -910,6 +913,9 @@ ccgo check [OPTIONS] [PLATFORM]
 | Option | Description |
 |--------|-------------|
 | `--verbose` | Show detailed check results |
+| `--no-fetch` | Skip automatic fetching of missing project dependencies |
+
+Before checking, ccgo fetches dependencies declared in `CCGO.toml` that are missing (variant-aware, so `--variant` fetches into the overlay's dependency root), matching `ccgo build`/`ccgo test`. Fetch failures stop execution before CMake configure. Use `--no-fetch` in offline or pre-provisioned CI environments.
 
 ### Examples
 

@@ -295,7 +295,6 @@ impl DependencyResolver {
                 revision: None,
             };
             if let Some(path) = crate::registry::git_cache::installed_path(
-                &self.project_root,
                 &spec,
                 &dep.version,
                 self.lockfile.as_ref(),
@@ -887,7 +886,6 @@ path = "../dep_d"
 
         // Querying for the oversea variant must not fall back to the base entry.
         let path = crate::registry::git_cache::installed_path(
-            project_root,
             &spec,
             "1.0.0",
             Some(&lockfile),
@@ -899,7 +897,6 @@ path = "../dep_d"
 
         // Querying for the base variant returns the (absent) base install path.
         let path = crate::registry::git_cache::installed_path(
-            project_root,
             &spec,
             "1.0.0",
             Some(&lockfile),

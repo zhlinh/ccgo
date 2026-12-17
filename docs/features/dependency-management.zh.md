@@ -356,8 +356,9 @@ ccgo tree --variant oversea
 
 `ccgo fetch --locked --variant oversea` 只校验所选覆盖层的 lockfile 条目。
 
-> **注意：** `ccgo run --bin` 构建的是独立 CMake 工程，不会消费所选的变体/特性；
-> 该标志仅为 CLI 一致性而接受。
+> **注意：** `ccgo run --bin` 构建的是独立 CMake 工程，不会消费 ccgo 的依赖或编译特性；
+> 它会拒绝 `--variant`/`--features`/`--all-features`/`--no-default-features`，
+> 并报错提示，而不是静默忽略（与 `--app` 一致）。
 
 ## 平台特定依赖
 

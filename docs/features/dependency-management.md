@@ -361,8 +361,9 @@ ccgo tree --variant oversea
 lockfile entries.
 
 > **Note:** `ccgo run --bin` builds a standalone CMake project and does not
-> consume the selected variant/features — the flag is accepted there for CLI
-> parity only.
+> consume ccgo dependencies or compile features — it rejects
+> `--variant`/`--features`/`--all-features`/`--no-default-features` with an
+> error instead of silently ignoring them (same as `--app`).
 
 ## Platform-Specific Dependencies
 

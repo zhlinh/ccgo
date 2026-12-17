@@ -32,6 +32,10 @@ pub struct CheckCommand {
     #[arg(long)]
     pub all_features: bool,
 
+    /// Skip automatic fetching of missing project dependencies before checking
+    #[arg(long)]
+    pub no_fetch: bool,
+
     /// Variant-scoped dependency overlay (comma-separated)
     ///
     /// Selects the `[variants.<name>]` dependency overlay used for the
@@ -48,6 +52,18 @@ impl CheckCommand {
         // Load project configuration
         let config = CcgoConfig::load()?;
         let package = config.require_package()?;
+
+        // Fetch missing dependencies (variant-aware) before CMake configure,
+        // matching `ccgo build` / `ccgo test`. A clean checkout with
+        // `--variant` would otherwise fail in CMake discovery.
+        if !self.no_fetch {
+            crate::commands::fetch::auto_fetch_if_needed(
+                &current_dir,
+                &config,
+                &self.variant,
+                verbose,
+            )?;
+        }
 
         eprintln!("🔍 Checking {} for compilation errors...\n", package.name);
 
@@ -73,6 +89,7 @@ impl CheckCommand {
             all_features: self.all_features,
             cache: Some("none".to_string()),
             analytics: false,
+            no_fetch: self.no_fetch,
             linkage_default: None,
             linkage_overrides: std::collections::HashMap::new(),
             ..crate::builder::BuildOptions::default()
@@ -83,13 +100,44 @@ impl CheckCommand {
         // Set up build directory for syntax check
         let build_dir = current_dir.join(crate::utils::paths::CCGO_BUILD_DIR).join("check");
 
+        let cmake = self.build_cmake_config(&current_dir, &build_dir, &ctx, verbose)?;
+
+        // Run CMake configure
+        if verbose {
+            eprintln!("Running CMake configure...");
+        }
+        cmake.configure()?;
+
+        // Run CMake build to verify compilation
+        if verbose {
+            eprintln!("Running compilation check...");
+        }
+        cmake.build()?;
+
+        let duration = start.elapsed();
+        eprintln!(
+            "\n✅ {} compiles successfully ({:.2}s)",
+            package.name,
+            duration.as_secs_f64()
+        );
+
+        Ok(())
+    }
+
+    fn build_cmake_config(
+        &self,
+        current_dir: &std::path::Path,
+        build_dir: &std::path::Path,
+        ctx: &BuildContext,
+        verbose: bool,
+    ) -> Result<CMakeConfig> {
         let build_type = if self.release {
             BuildType::Release
         } else {
             BuildType::Debug
         };
 
-        let mut cmake = CMakeConfig::new(current_dir.clone(), build_dir.clone())
+        let mut cmake = CMakeConfig::new(current_dir.to_path_buf(), build_dir.to_path_buf())
             .build_type(build_type)
             .variable("CCGO_BUILD_STATIC", "ON")
             .variable("CCGO_BUILD_SHARED", "OFF")
@@ -127,26 +175,7 @@ impl CheckCommand {
             cmake = cmake.variable(name, value);
         }
 
-        // Run CMake configure
-        if verbose {
-            eprintln!("Running CMake configure...");
-        }
-        cmake.configure()?;
-
-        // Run CMake build to verify compilation
-        if verbose {
-            eprintln!("Running compilation check...");
-        }
-        cmake.build()?;
-
-        let duration = start.elapsed();
-        eprintln!(
-            "\n✅ {} compiles successfully ({:.2}s)",
-            package.name,
-            duration.as_secs_f64()
-        );
-
-        Ok(())
+        Ok(cmake)
     }
 }
 
@@ -177,5 +206,20 @@ mod tests {
 
         let parsed = <Args as clap::Parser>::try_parse_from(["ccgo"]).unwrap();
         assert!(parsed.cmd.variant.is_empty());
+    }
+
+    #[test]
+    fn parse_no_fetch_flag() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            cmd: CheckCommand,
+        }
+
+        let parsed = <Args as clap::Parser>::try_parse_from(["ccgo", "--no-fetch"]).unwrap();
+        assert!(parsed.cmd.no_fetch);
+
+        let parsed = <Args as clap::Parser>::try_parse_from(["ccgo"]).unwrap();
+        assert!(!parsed.cmd.no_fetch);
     }
 }

@@ -294,47 +294,15 @@ impl VendorCommand {
         );
 
         let ccgo_home = Self::get_ccgo_home();
-        let mut vendor_config = VendorConfig::new();
-        let mut vendored_count = 0;
-        let mut skipped_count = 0;
-        let mut failed_count = 0;
-
-        // Track which packages we're vendoring (for cleanup)
-        let mut vendored_names: Vec<String> = Vec::new();
-
-        for locked_pkg in packages_to_vendor {
-            vendored_names.push(locked_pkg.name.clone());
-
-            // Check if already vendored and up-to-date
-            if !self.sync {
-                if let Some(ref existing) = existing_vendor_config {
-                    if let Some(existing_pkg) =
-                        existing.get_package(&locked_pkg.name, &locked_pkg.variants)
-                    {
-                        if existing_pkg.source == locked_pkg.source {
-                            if verbose {
-                                println!("   ⏭️  {} already vendored", locked_pkg.name);
-                            }
-                            vendor_config.upsert_package(existing_pkg.clone());
-                            skipped_count += 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            match self.vendor_package(locked_pkg, &project_dir, &vendor_root, &ccgo_home, verbose) {
-                Ok(vendored_pkg) => {
-                    println!("   ✓ Vendored {}", locked_pkg.name);
-                    vendor_config.upsert_package(vendored_pkg);
-                    vendored_count += 1;
-                }
-                Err(e) => {
-                    eprintln!("   ✗ Failed to vendor {}: {}", locked_pkg.name, e);
-                    failed_count += 1;
-                }
-            }
-        }
+        let (mut vendor_config, vendored_count, skipped_count, failed_count, vendored_names) =
+            self.vendor_packages(
+                &packages_to_vendor,
+                existing_vendor_config.as_ref(),
+                &project_dir,
+                &vendor_root,
+                &ccgo_home,
+                verbose,
+            );
 
         // Clean up unused dependencies
         if !self.no_delete {
@@ -345,6 +313,27 @@ impl VendorCommand {
         vendor_config.metadata.generated_at = Some(chrono::Local::now().to_rfc3339());
         vendor_config.save(&vendor_root)?;
 
+        self.print_vendor_summary(
+            &vendor_root,
+            vendored_count,
+            skipped_count,
+            failed_count,
+        );
+
+        if failed_count > 0 {
+            bail!("{} package(s) failed to vendor", failed_count);
+        }
+
+        Ok(())
+    }
+
+    fn print_vendor_summary(
+        &self,
+        vendor_root: &Path,
+        vendored_count: usize,
+        skipped_count: usize,
+        failed_count: usize,
+    ) {
         // Summary
         println!("\n{}", "=".repeat(80));
         println!("Vendor Summary");
@@ -362,12 +351,71 @@ impl VendorCommand {
         println!("\n💡 To use vendored dependencies:");
         println!("   - Dependencies are now in {}/", self.path);
         println!("   - Commit vendor/ to version control for offline builds");
+    }
 
-        if failed_count > 0 {
-            bail!("{} package(s) failed to vendor", failed_count);
+    /// Vendor all lockfile packages for the selected variant scope.
+    ///
+    /// Returns the updated vendor config plus vendored/skipped/failed counts
+    /// and the names of packages that should be kept during cleanup.
+    #[allow(clippy::too_many_arguments)]
+    fn vendor_packages(
+        &self,
+        packages_to_vendor: &[&LockedPackage],
+        existing_vendor_config: Option<&VendorConfig>,
+        project_dir: &Path,
+        vendor_root: &Path,
+        ccgo_home: &Path,
+        verbose: bool,
+    ) -> (VendorConfig, usize, usize, usize, Vec<String>) {
+        let mut vendor_config = VendorConfig::new();
+        let mut vendored_count = 0;
+        let mut skipped_count = 0;
+        let mut failed_count = 0;
+
+        // Track which packages we're vendoring (for cleanup)
+        let mut vendored_names: Vec<String> = Vec::new();
+
+        for locked_pkg in packages_to_vendor {
+            vendored_names.push(locked_pkg.name.clone());
+
+            // Check if already vendored and up-to-date
+            if !self.sync {
+                if let Some(existing) = existing_vendor_config {
+                    if let Some(existing_pkg) =
+                        existing.get_package(&locked_pkg.name, &locked_pkg.variants)
+                    {
+                        if existing_pkg.source == locked_pkg.source {
+                            if verbose {
+                                println!("   ⏭️  {} already vendored", locked_pkg.name);
+                            }
+                            vendor_config.upsert_package(existing_pkg.clone());
+                            skipped_count += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            match self.vendor_package(locked_pkg, project_dir, vendor_root, ccgo_home, verbose) {
+                Ok(vendored_pkg) => {
+                    println!("   ✓ Vendored {}", locked_pkg.name);
+                    vendor_config.upsert_package(vendored_pkg);
+                    vendored_count += 1;
+                }
+                Err(e) => {
+                    eprintln!("   ✗ Failed to vendor {}: {}", locked_pkg.name, e);
+                    failed_count += 1;
+                }
+            }
         }
 
-        Ok(())
+        (
+            vendor_config,
+            vendored_count,
+            skipped_count,
+            failed_count,
+            vendored_names,
+        )
     }
 
     /// Vendor a single package
@@ -643,7 +691,7 @@ impl VendorCommand {
 
         let packages = lockfile.packages_for_variants(overlay_variants);
 
-        for locked_pkg in packages {
+        for locked_pkg in &packages {
             let pkg_dir = vendor_root.join(&locked_pkg.name);
 
             if !pkg_dir.exists() {
@@ -681,10 +729,7 @@ impl VendorCommand {
 
         if missing.is_empty() && outdated.is_empty() && corrupted.is_empty() {
             println!("\n✓ Vendor directory is up-to-date");
-            println!(
-                "  {} packages verified",
-                lockfile.packages_for_variants(overlay_variants).len()
-            );
+            println!("  {} packages verified", packages.len());
             Ok(())
         } else {
             println!("\n⚠️  Vendor directory needs update:");

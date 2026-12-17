@@ -945,17 +945,9 @@ impl BuildCommand {
         let mut command_timer = crate::builder::timing::CommandTimer::start();
         let current_dir = std::env::current_dir()?;
 
-        if self.workspace || self.package.is_some() {
-            self.execute_workspace_build(&current_dir, verbose)?;
+        if self.try_execute_workspace_build(&current_dir, verbose)? {
             command_timer.success = Some(true);
             return Ok(Vec::new());
-        }
-
-        if Workspace::is_workspace(&current_dir) {
-            eprintln!(
-                "ℹ️  In workspace root. Use --workspace to build all members, \
-                 or --package <name> to build a specific member."
-            );
         }
 
         let config = CcgoConfig::load()?;
@@ -1004,6 +996,23 @@ impl BuildCommand {
         let result = self.execute_native_build(&ctx, &package, verbose);
         command_timer.success = Some(result.is_ok());
         result
+    }
+
+    /// Run the workspace build path when requested, returning `true` when it ran.
+    fn try_execute_workspace_build(&self, current_dir: &Path, verbose: bool) -> Result<bool> {
+        if self.workspace || self.package.is_some() {
+            self.execute_workspace_build(current_dir, verbose)?;
+            return Ok(true);
+        }
+
+        if Workspace::is_workspace(current_dir) {
+            eprintln!(
+                "ℹ️  In workspace root. Use --workspace to build all members, \
+                 or --package <name> to build a specific member."
+            );
+        }
+
+        Ok(false)
     }
 
     fn initialize_performance_report(

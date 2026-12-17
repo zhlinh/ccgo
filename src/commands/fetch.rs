@@ -896,8 +896,9 @@ impl FetchCommand {
     ///
     /// The source project previously ran `ccgo install` to populate
     /// `$CCGO_HOME/packages/<name>/<version>/`. We link that directory into
-    /// the current project's `.ccgo/deps/<name>/`. Equivalent to consuming
-    /// a `mvn install`-produced artifact from `~/.m2/`.
+    /// the current project's effective deps root (`install_path`, i.e.
+    /// `.ccgo/deps/<name>/` or `.ccgo/variant-deps/<slug>/<name>/`). Equivalent
+    /// to consuming a `mvn install`-produced artifact from `~/.m2/`.
     fn install_from_local_packages(
         &self,
         dep_name: &str,

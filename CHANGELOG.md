@@ -173,6 +173,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   linkage. This prevents a class of bugs where the materialize step is
   skipped and the resolver silently produces an incorrect link line.
 
+### Removed
+
+* `Lockfile::packages_map()` is removed (replaced by the variant-scoped
+  `packages_for_variants(&[String])` lookup). Callers that built a
+  name → `LockedPackage` map should instead filter
+  `packages_for_variants(&[])` or use `get_package(name, &[])` for the base
+  dependency set.
+
 ## [3.4.4] - 2026-04-20
 
 ### Added

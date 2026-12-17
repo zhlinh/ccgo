@@ -91,29 +91,8 @@ impl UpdateCommand {
             deps_to_update.len()
         );
 
-        let mut updates = Vec::new();
-        let mut up_to_date = Vec::new();
-        let mut errors = Vec::new();
-
-        for dep in deps_to_update {
-            match self.check_dependency_update(dep, &project_dir, &effective, verbose) {
-                Ok(Some(update_info)) => {
-                    println!(
-                        "   ⬆  {} {} → {}",
-                        update_info.name, update_info.current_version, update_info.new_version
-                    );
-                    updates.push(update_info);
-                }
-                Ok(None) => {
-                    println!("   ✓ {} (up to date)", dep.name);
-                    up_to_date.push(dep.name.clone());
-                }
-                Err(e) => {
-                    eprintln!("   ✗ {}: {}", dep.name, e);
-                    errors.push((dep.name.clone(), e));
-                }
-            }
-        }
+        let (updates, up_to_date, errors) =
+            self.check_dependency_updates(&deps_to_update, &project_dir, &effective, verbose);
 
         // Summary
         println!("\n{}", "=".repeat(80));
@@ -146,6 +125,44 @@ impl UpdateCommand {
         }
 
         Ok(())
+    }
+
+    fn check_dependency_updates(
+        &self,
+        deps_to_update: &[&DependencyConfig],
+        project_dir: &Path,
+        effective: &EffectiveDependencies,
+        verbose: bool,
+    ) -> (
+        Vec<UpdateInfo>,
+        Vec<String>,
+        Vec<(String, anyhow::Error)>,
+    ) {
+        let mut updates = Vec::new();
+        let mut up_to_date = Vec::new();
+        let mut errors = Vec::new();
+
+        for dep in deps_to_update {
+            match self.check_dependency_update(dep, project_dir, effective, verbose) {
+                Ok(Some(update_info)) => {
+                    println!(
+                        "   ⬆  {} {} → {}",
+                        update_info.name, update_info.current_version, update_info.new_version
+                    );
+                    updates.push(update_info);
+                }
+                Ok(None) => {
+                    println!("   ✓ {} (up to date)", dep.name);
+                    up_to_date.push(dep.name.clone());
+                }
+                Err(e) => {
+                    eprintln!("   ✗ {}: {}", dep.name, e);
+                    errors.push((dep.name.clone(), e));
+                }
+            }
+        }
+
+        (updates, up_to_date, errors)
     }
 
     /// Check if a dependency has updates available

@@ -128,7 +128,7 @@ impl CcgoConfig {
     /// `self.dependencies` list is cloned, then each selected variant applies
     /// `remove` followed by `dependencies` upsert in order.
     pub fn effective_dependencies(&self, selected_variants: &[String]) -> Result<EffectiveDependencies> {
-        let mut selected: Vec<String> = selected_variants.iter().cloned().collect();
+        let mut selected: Vec<String> = selected_variants.to_vec();
         selected.sort();
         selected.dedup();
 
@@ -136,7 +136,7 @@ impl CcgoConfig {
         let overlay_variants: Vec<String> = selected
             .iter()
             .filter(|name| {
-                self.variants.get(*name).map_or(false, |v| {
+                self.variants.get(*name).is_some_and(|v| {
                     !v.remove.is_empty() || !v.dependencies.is_empty()
                 })
             })
@@ -172,7 +172,7 @@ impl CcgoConfig {
     ) -> Vec<String> {
         let mut result: Vec<String> = requested.to_vec();
 
-        let mut selected: Vec<String> = selected_variants.iter().cloned().collect();
+        let mut selected: Vec<String> = selected_variants.to_vec();
         selected.sort();
         selected.dedup();
 

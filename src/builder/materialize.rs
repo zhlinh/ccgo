@@ -212,6 +212,7 @@ pub fn write_fingerprint(path: &Path, value: &str) -> Result<()> {
 /// here would couple `--build-as` for the *dep* to the *consumer*'s
 /// preference, which is the wrong direction — the hint already encodes
 /// what the consumer wants from the dep.
+#[allow(clippy::too_many_arguments)]
 pub fn materialize_source_deps_inner(
     project_root: &Path,
     platform: &str,

@@ -928,6 +928,23 @@ pub fn build_apple(ctx: &BuildContext) -> Result<Vec<BuildResult>> {
     Ok(Vec::new())
 }
 
+/// Report a generated Xcode project and try to open it on macOS.
+pub(super) fn report_ide_project(project_file: &std::path::Path, build_dir: &std::path::Path) {
+    if project_file.exists() {
+        eprintln!("\n✓ Xcode project generated: {}", project_file.display());
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("open").arg(project_file).status();
+        }
+    } else {
+        eprintln!(
+            "\n✓ IDE project files generated in: {}",
+            build_dir.display()
+        );
+    }
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;

@@ -731,9 +731,11 @@ impl BuildContext {
         incremental::BuildState::hash_options(&options_str)
     }
 
-    /// Resolve the linkage for every entry in `[[dependencies]]` against the
-    /// dep's already-fetched artifacts in `.ccgo/deps/<name>/`. Returns
-    /// `(name, ResolvedLinkage)` pairs for CMake to consume.
+    /// Resolve the linkage for every entry in the effective dependency set
+    /// against the dep's already-fetched artifacts in the effective deps root
+    /// (`.ccgo/deps/<name>/`, or `.ccgo/variant-deps/<slug>/<name>/` when a
+    /// variant overlay is selected). Returns `(name, ResolvedLinkage)` pairs
+    /// for CMake to consume.
     pub fn resolved_dep_linkages(
         &self,
         platform: &str,
@@ -747,10 +749,12 @@ impl BuildContext {
             );
         }
 
-        // Normalize platform to lowercase: artifact paths (.ccgo/deps/<name>/lib/<platform>/)
-        // are always lowercase, but PlatformBuilder::platform_name() returns
-        // "Android" (capital A) for historical reasons. Lowercase here so the
-        // helper is resilient to whatever the caller passes.
+        // Normalize platform to lowercase: artifact paths
+        // (<deps root>/<name>/lib/<platform>/, whether base `.ccgo/deps` or a
+        // variant `.ccgo/variant-deps/<slug>`) are always lowercase, but
+        // PlatformBuilder::platform_name() returns "Android" (capital A) for
+        // historical reasons. Lowercase here so the helper is resilient to
+        // whatever the caller passes.
         let platform = platform.to_lowercase();
 
         // Resolve the effective dependency set for the current `--variant`

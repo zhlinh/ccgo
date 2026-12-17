@@ -59,13 +59,36 @@ pub struct RunCommand {
     /// Variant-scoped dependency overlay (comma-separated)
     ///
     /// Accepted for CLI parity with the other build commands. The standalone
-    /// run CMake path does not consume ccgo dependencies; `--app` rejects it.
+    /// `--bin` CMake path does not consume ccgo dependencies or compile
+    /// features, so it rejects this flag (as does `--app`).
     #[arg(long, value_delimiter = ',')]
     pub variant: Vec<String>,
 
     /// Arguments for the executable, or Flutter/Tauri CLI options with --app
     #[arg(last = true)]
     pub args: Vec<String>,
+}
+
+/// Reject feature/variant flags on the standalone `--bin` CMake path.
+///
+/// `run_bin` builds a minimal, self-contained CMake project that does not
+/// consume ccgo dependencies or compile features. Silently ignoring
+/// `--features`/`--variant`/`--all-features`/`--no-default-features` there
+/// would mislead users into thinking they took effect.
+fn validate_bin_options(
+    features: &[String],
+    all_features: bool,
+    no_default_features: bool,
+    variant: &[String],
+) -> Result<()> {
+    if !features.is_empty() || all_features || no_default_features || !variant.is_empty() {
+        bail!(
+            "--bin builds a standalone CMake project and does not use ccgo \
+             feature/variant flags; remove --features/--variant/--all-features/\
+             --no-default-features"
+        );
+    }
+    Ok(())
 }
 
 impl RunCommand {
@@ -94,6 +117,16 @@ impl RunCommand {
     }
 
     fn run_bin(&self, config: &CcgoConfig, root: &Path, name: &str, verbose: bool) -> Result<()> {
+        // The standalone `--bin` CMake path does not consume ccgo dependencies
+        // or compile features, so reject those flags instead of silently
+        // ignoring them (mirrors `--app` validation in run_app.rs).
+        validate_bin_options(
+            &self.features,
+            self.all_features,
+            self.no_default_features,
+            &self.variant,
+        )?;
+
         let bin = config
             .bins
             .iter()
@@ -340,5 +373,17 @@ mod tests {
 
         let parsed = <Args as clap::Parser>::try_parse_from(["ccgo"]).unwrap();
         assert!(parsed.cmd.variant.is_empty());
+    }
+
+    #[test]
+    fn standalone_bin_rejects_feature_and_variant_flags() {
+        assert!(validate_bin_options(&[], false, false, &[]).is_ok());
+
+        let err = validate_bin_options(&["net".to_string()], false, false, &[]).unwrap_err();
+        assert!(err.to_string().contains("--bin"), "got: {err}");
+
+        assert!(validate_bin_options(&[], true, false, &[]).is_err());
+        assert!(validate_bin_options(&[], false, true, &[]).is_err());
+        assert!(validate_bin_options(&[], false, false, &["oversea".to_string()]).is_err());
     }
 }

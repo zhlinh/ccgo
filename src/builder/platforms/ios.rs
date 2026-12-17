@@ -582,20 +582,7 @@ impl IosBuilder {
 
         // Find and report project file
         let project_file = build_dir.join(format!("{}.xcodeproj", ctx.lib_name()));
-        if project_file.exists() {
-            eprintln!("\n✓ Xcode project generated: {}", project_file.display());
-
-            // Try to open the project
-            #[cfg(target_os = "macos")]
-            {
-                let _ = Command::new("open").arg(&project_file).status();
-            }
-        } else {
-            eprintln!(
-                "\n✓ IDE project files generated in: {}",
-                build_dir.display()
-            );
-        }
+        super::report_ide_project(&project_file, &build_dir);
 
         // Return a placeholder result for IDE generation
         Ok(BuildResult {

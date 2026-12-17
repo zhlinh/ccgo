@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{BuildContext, BuildOptions, BuildResult};
 use crate::commands::build::{BuildTarget, LinkType};
-use crate::config::{BuildBackend, CcgoConfig};
+use crate::config::{BazelConfig, BuildBackend, BuildConfig, CcgoConfig};
 
 pub fn is_enabled(config: &CcgoConfig) -> bool {
     config
@@ -28,6 +28,25 @@ fn host_arch() -> &'static str {
 }
 
 pub fn validate(config: &CcgoConfig, options: &BuildOptions) -> Result<()> {
+    validate_host(options)?;
+    validate_variant_overlays(config, options)?;
+    validate_unsupported_options(options)?;
+    let build = config
+        .build
+        .as_ref()
+        .context("Missing [build] configuration")?;
+    validate_build_config(build)?;
+    validate_platform_config(config, &options.target)?;
+    let bazel = build
+        .bazel
+        .as_ref()
+        .context("Bazel backend requires [build.bazel] with targets")?;
+    validate_bazel_targets(bazel)?;
+    validate_bazel_arguments(bazel)?;
+    Ok(())
+}
+
+fn validate_host(options: &BuildOptions) -> Result<()> {
     let host_target = match std::env::consts::OS {
         "macos" => BuildTarget::Macos,
         "linux" => BuildTarget::Linux,
@@ -49,20 +68,29 @@ pub fn validate(config: &CcgoConfig, options: &BuildOptions) -> Result<()> {
     {
         bail!("Bazel backend does not support Docker, IDE generation or ccgo profiles/sanitizers");
     }
+    Ok(())
+}
+
+fn validate_variant_overlays(config: &CcgoConfig, options: &BuildOptions) -> Result<()> {
     // Variant dependency overlays swap in a different effective dependency set
     // that Bazel has no mapping for; rejecting early avoids silently reading
     // the base dependencies for a variant-selected build.
-    if !options.variants.is_empty() {
-        let effective = config.effective_dependencies(&options.variants)?;
-        if !effective.overlay_variants.is_empty() {
-            bail!(
-                "Bazel backend does not support variant dependency overlays; \
-                 selected variants {:?} change the effective dependency set. \
-                 Configure Bazel rules directly instead of --variant.",
-                effective.overlay_variants
-            );
-        }
+    if options.variants.is_empty() {
+        return Ok(());
     }
+    let effective = config.effective_dependencies(&options.variants)?;
+    if !effective.overlay_variants.is_empty() {
+        bail!(
+            "Bazel backend does not support variant dependency overlays; \
+             selected variants {:?} change the effective dependency set. \
+             Configure Bazel rules directly instead of --variant.",
+            effective.overlay_variants
+        );
+    }
+    Ok(())
+}
+
+fn validate_unsupported_options(options: &BuildOptions) -> Result<()> {
     if !options.features.is_empty()
         || options.all_features
         || !options.use_default_features
@@ -80,10 +108,10 @@ pub fn validate(config: &CcgoConfig, options: &BuildOptions) -> Result<()> {
     {
         bail!("Bazel backend does not map ccgo features, STL, compiler cache or dependency linkage options; configure Bazel rules/arguments instead");
     }
-    let build = config
-        .build
-        .as_ref()
-        .context("Missing [build] configuration")?;
+    Ok(())
+}
+
+fn validate_build_config(build: &BuildConfig) -> Result<()> {
     if build.cmake.is_some() || build.cmake_file.is_some() || build.verinfo_path.is_some() {
         bail!("Bazel backend cannot apply build.cmake, build.cmake_file or build.verinfo_path");
     }
@@ -95,10 +123,14 @@ pub fn validate(config: &CcgoConfig, options: &BuildOptions) -> Result<()> {
     {
         bail!("Bazel backend cannot apply ccgo symbol visibility, submodule dependencies or dependency linkage settings");
     }
+    Ok(())
+}
+
+fn validate_platform_config(config: &CcgoConfig, target: &BuildTarget) -> Result<()> {
     let platform_build = config
         .platforms
         .as_ref()
-        .and_then(|platforms| match options.target {
+        .and_then(|platforms| match target {
             BuildTarget::Macos => platforms.macos.as_ref().and_then(|p| p.build.as_ref()),
             BuildTarget::Linux => platforms.linux.as_ref().and_then(|p| p.build.as_ref()),
             _ => None,
@@ -106,10 +138,10 @@ pub fn validate(config: &CcgoConfig, options: &BuildOptions) -> Result<()> {
     if platform_build.is_some_and(|b| b.cmake.is_some() || b.cmake_file.is_some()) {
         bail!("Bazel backend cannot apply platform-specific CMake configuration");
     }
-    let bazel = build
-        .bazel
-        .as_ref()
-        .context("Bazel backend requires [build.bazel] with targets")?;
+    Ok(())
+}
+
+fn validate_bazel_targets(bazel: &BazelConfig) -> Result<()> {
     if bazel.targets.is_empty()
         || bazel
             .targets
@@ -118,6 +150,10 @@ pub fn validate(config: &CcgoConfig, options: &BuildOptions) -> Result<()> {
     {
         bail!("build.bazel.targets must contain nonempty Bazel target labels");
     }
+    Ok(())
+}
+
+fn validate_bazel_arguments(bazel: &BazelConfig) -> Result<()> {
     // Keep ccgo's output discovery and reported architecture authoritative.
     for arg in &bazel.arguments {
         if !arg.starts_with("--")
@@ -221,12 +257,43 @@ pub fn build(ctx: &BuildContext) -> Result<BuildResult> {
         bail!("Bazel backend requires an existing MODULE.bazel or WORKSPACE at the project root");
     }
     let bazel = ctx.config.build.as_ref().unwrap().bazel.as_ref().unwrap();
-    let executable = bazel.executable.as_deref().unwrap_or("bazel");
     std::fs::create_dir_all(&ctx.ccgo_build_root)?;
     let events = tempfile::Builder::new()
         .prefix("bazel-events-")
         .suffix(".json")
         .tempfile_in(&ctx.ccgo_build_root)?;
+    run_bazel(ctx, bazel, events.path())?;
+    let paths = output_files(&std::fs::read_to_string(events.path())?)?;
+    let platform = ctx.options.target.to_string();
+    let archive = ctx.archive_builder(&platform, "")?;
+    let kinds = package_bazel_outputs(ctx, &archive, paths)?;
+    let includes = ctx.include_source_dir();
+    if includes.is_dir() {
+        archive.add_directory(
+            &includes,
+            &super::archive::get_unified_include_path(ctx.lib_name(), &includes),
+        )?;
+    }
+    let architectures = vec![host_arch().to_string()];
+    let link_type = if kinds.len() == 2 {
+        "all"
+    } else {
+        *kinds.first().unwrap()
+    };
+    let sdk_archive =
+        archive.create_sdk_archive_with_toolchain(&architectures, link_type, Some("bazel"))?;
+    archive.cleanup()?;
+    Ok(BuildResult {
+        sdk_archive,
+        symbols_archive: None,
+        aar_archive: None,
+        duration_secs: start.elapsed().as_secs_f64(),
+        architectures,
+    })
+}
+
+fn run_bazel(ctx: &BuildContext, bazel: &BazelConfig, events_path: &std::path::Path) -> Result<()> {
+    let executable = bazel.executable.as_deref().unwrap_or("bazel");
     let mut command = Command::new(executable);
     command
         .current_dir(&ctx.project_root)
@@ -238,10 +305,7 @@ pub fn build(ctx: &BuildContext) -> Result<BuildResult> {
             if ctx.options.release { "opt" } else { "dbg" }
         ))
         .arg(format!("--jobs={}", ctx.jobs()))
-        .arg(format!(
-            "--build_event_json_file={}",
-            events.path().display()
-        ))
+        .arg(format!("--build_event_json_file={}", events_path.display()))
         .arg("--build_event_json_file_path_conversion=false")
         .arg("--remote_download_outputs=all")
         .arg("--")
@@ -255,9 +319,14 @@ pub fn build(ctx: &BuildContext) -> Result<BuildResult> {
     if !status.success() {
         bail!("Bazel build failed ({status})");
     }
-    let paths = output_files(&std::fs::read_to_string(events.path())?)?;
-    let platform = ctx.options.target.to_string();
-    let archive = ctx.archive_builder(&platform, "")?;
+    Ok(())
+}
+
+fn package_bazel_outputs(
+    ctx: &BuildContext,
+    archive: &super::archive::ArchiveBuilder,
+    paths: BTreeSet<PathBuf>,
+) -> Result<BTreeSet<&'static str>> {
     let mut destinations = BTreeSet::new();
     let mut kinds = BTreeSet::new();
     for path in paths {
@@ -285,29 +354,7 @@ pub fn build(ctx: &BuildContext) -> Result<BuildResult> {
     if kinds.is_empty() {
         bail!("Bazel targets produced no matching .a/.so/.dylib default outputs; select library targets and check --build-as");
     }
-    let includes = ctx.include_source_dir();
-    if includes.is_dir() {
-        archive.add_directory(
-            &includes,
-            &super::archive::get_unified_include_path(ctx.lib_name(), &includes),
-        )?;
-    }
-    let architectures = vec![host_arch().to_string()];
-    let link_type = if kinds.len() == 2 {
-        "all"
-    } else {
-        *kinds.first().unwrap()
-    };
-    let sdk_archive =
-        archive.create_sdk_archive_with_toolchain(&architectures, link_type, Some("bazel"))?;
-    archive.cleanup()?;
-    Ok(BuildResult {
-        sdk_archive,
-        symbols_archive: None,
-        aar_archive: None,
-        duration_secs: start.elapsed().as_secs_f64(),
-        architectures,
-    })
+    Ok(kinds)
 }
 
 #[cfg(test)]

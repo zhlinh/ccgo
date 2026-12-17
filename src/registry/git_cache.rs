@@ -45,7 +45,6 @@ pub struct GitCheckout {
 
 /// Prefer this project's locked tree over another project's refreshed pointer.
 pub fn installed_path(
-    _project: &Path,
     spec: &GitCacheSpec<'_>,
     version: &str,
     lockfile: Option<&crate::lockfile::Lockfile>,

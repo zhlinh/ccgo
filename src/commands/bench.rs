@@ -37,6 +37,10 @@ pub struct BenchCommand {
     #[arg(long)]
     pub run_only: bool,
 
+    /// Skip automatic fetching of missing project dependencies before building benchmarks
+    #[arg(long)]
+    pub no_fetch: bool,
+
     /// Number of parallel jobs for building
     #[arg(short, long)]
     pub jobs: Option<usize>,
@@ -117,6 +121,12 @@ impl BenchCommand {
         let project_root = std::env::current_dir()?;
 
         self.validate_profile()?;
+
+        // Fetch missing dependencies (variant-aware) before building, matching
+        // `ccgo test`. Skipped for `--no-fetch`, saved-run listing, and
+        // `--run-only` without IDE project generation (nothing to build).
+        self.fetch_dependencies(&project_root, &config, verbose)?;
+
         let options = self.build_options(verbose);
 
         let ctx = BuildContext::new_with_platform_name(
@@ -168,6 +178,18 @@ impl BenchCommand {
         Ok(())
     }
 
+    fn fetch_dependencies(
+        &self,
+        project_root: &Path,
+        config: &CcgoConfig,
+        verbose: bool,
+    ) -> Result<()> {
+        if self.no_fetch || self.list_runs || (self.run_only && !self.ide_project) {
+            return Ok(());
+        }
+        crate::commands::fetch::auto_fetch_if_needed(project_root, config, &self.variant, verbose)
+    }
+
     fn build_options(&self, verbose: bool) -> BuildOptions {
         let sanitizer = if self.asan {
             Some(crate::builder::sanitizer::SanitizerKind::Address)
@@ -195,6 +217,7 @@ impl BenchCommand {
             all_features: false,
             cache: Some("auto".to_string()),
             analytics: false,
+            no_fetch: self.no_fetch,
             linkage_default: None,
             linkage_overrides: std::collections::HashMap::new(),
             sanitizer,
@@ -380,5 +403,20 @@ mod tests {
 
         let parsed = <Args as clap::Parser>::try_parse_from(["ccgo"]).unwrap();
         assert!(parsed.cmd.variant.is_empty());
+    }
+
+    #[test]
+    fn parse_no_fetch_flag() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            cmd: BenchCommand,
+        }
+
+        let parsed = <Args as clap::Parser>::try_parse_from(["ccgo", "--no-fetch"]).unwrap();
+        assert!(parsed.cmd.no_fetch);
+
+        let parsed = <Args as clap::Parser>::try_parse_from(["ccgo"]).unwrap();
+        assert!(!parsed.cmd.no_fetch);
     }
 }
