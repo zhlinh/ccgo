@@ -206,6 +206,7 @@ impl AddCommand {
             conflict_strategy: crate::commands::fetch::ConflictStrategy::default(),
             workspace: false,
             package: None,
+            variant: vec![],
         };
 
         if let Err(e) = fetch_cmd.execute(verbose) {

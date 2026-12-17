@@ -11,7 +11,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::{CcgoConfig, DependencyConfig};
+use crate::config::{CcgoConfig, DependencyConfig, EffectiveDependencies};
 use crate::dependency::graph::DependencyGraph;
 use crate::dependency::resolver::resolve_dependencies_with_strategy;
 use crate::dependency::version_resolver::ConflictStrategy as VersionConflictStrategy;
@@ -90,6 +90,10 @@ pub struct FetchCommand {
     /// Install dependencies for a specific package (in a workspace)
     #[arg(long, short = 'p')]
     pub package: Option<String>,
+
+    /// Variant-scoped dependency overlay (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    pub variant: Vec<String>,
 }
 
 /// Git repository information (internal use)
@@ -118,6 +122,22 @@ struct FetchContext<'a> {
     config: &'a CcgoConfig,
     registries: &'a mut RegistrySession,
     completed: Vec<String>,
+    deps_dir: &'a Path,
+    overlay_variants: &'a [String],
+}
+
+/// Return the names of declared dependencies whose install directory is absent.
+///
+/// The check is scoped to the variant overlay's deps dir, so an `oversea`
+/// fetch does not consider a base `.ccgo/deps/<name>` as already installed.
+fn missing_dependencies(project_root: &Path, effective: &EffectiveDependencies) -> Vec<String> {
+    let deps_dir = effective.deps_dir(project_root);
+    effective
+        .deps
+        .iter()
+        .filter(|dep| !deps_dir.join(&dep.name).exists())
+        .map(|dep| dep.name.clone())
+        .collect()
 }
 
 /// Run `ccgo fetch` for a project directory if any declared deps are missing.
@@ -127,14 +147,11 @@ struct FetchContext<'a> {
 pub(crate) fn auto_fetch_if_needed(
     project_root: &Path,
     config: &CcgoConfig,
+    selected_variants: &[String],
     verbose: bool,
 ) -> Result<()> {
-    let missing: Vec<&str> = config
-        .dependencies
-        .iter()
-        .filter(|dep| !project_root.join(".ccgo/deps").join(&dep.name).exists())
-        .map(|dep| dep.name.as_str())
-        .collect();
+    let effective = config.effective_dependencies(selected_variants)?;
+    let missing = missing_dependencies(project_root, &effective);
 
     if missing.is_empty() {
         return Ok(());
@@ -155,6 +172,7 @@ pub(crate) fn auto_fetch_if_needed(
         conflict_strategy: crate::commands::fetch::ConflictStrategy::default(),
         workspace: false,
         package: None,
+        variant: selected_variants.to_vec(),
     }
     .execute_project(project_root, verbose)
 }
@@ -189,12 +207,18 @@ impl FetchCommand {
         self.clean_global_cache(&ccgo_home)?;
         let _home_guard = crate::registry::cache_access::home_lock(&ccgo_home, false)?;
 
-        let _project_guard = installation::lock_project(&project_dir)?;
-
         // Load CCGO.toml
         println!("\n📖 Reading dependencies from CCGO.toml...");
         let config = CcgoConfig::load_from(project_dir.join("CCGO.toml"))
             .context("Failed to load CCGO.toml")?;
+
+        // Resolve the effective dependency set for the selected variants.
+        let effective = config.effective_dependencies(&self.variant)?;
+        let deps_dir = effective.deps_dir(&project_dir);
+        let dependencies = &effective.deps;
+        let overlay_variants = &effective.overlay_variants;
+
+        let _project_guard = installation::lock_project(&project_dir, &deps_dir)?;
 
         // Load existing lockfile
         let existing_lockfile = Lockfile::load(&project_dir)?;
@@ -211,7 +235,6 @@ impl FetchCommand {
             );
         }
 
-        let dependencies = &config.dependencies;
         if dependencies.is_empty() {
             println!("   ℹ️  No dependencies defined in CCGO.toml");
             println!("\n💡 To add dependencies, edit CCGO.toml:");
@@ -223,7 +246,11 @@ impl FetchCommand {
             return Ok(());
         }
 
-        self.validate_locked_dependencies(existing_lockfile.as_ref(), dependencies)?;
+        self.validate_locked_dependencies(
+            existing_lockfile.as_ref(),
+            dependencies,
+            overlay_variants,
+        )?;
 
         let deps_to_install = self.selected_dependencies(dependencies);
 
@@ -236,9 +263,19 @@ impl FetchCommand {
             return Ok(());
         }
 
-        Self::print_dependencies(&deps_to_install, existing_lockfile.as_ref());
+        Self::print_dependencies(
+            &deps_to_install,
+            existing_lockfile.as_ref(),
+            overlay_variants,
+        );
 
-        let dependency_graph = self.resolve_install_graph(dependencies, &project_dir, &ccgo_home);
+        let dependency_graph = self.resolve_install_graph(
+            dependencies,
+            &project_dir,
+            &ccgo_home,
+            &deps_dir,
+            overlay_variants,
+        );
 
         let install_order = Self::installation_order(&dependency_graph, &deps_to_install);
 
@@ -264,13 +301,15 @@ impl FetchCommand {
             config: &config,
             registries: &mut registries,
             completed: Vec::new(),
+            deps_dir: &deps_dir,
+            overlay_variants,
         };
         let (installed_count, failed_count) =
             self.install_batch(&deps_to_process, &mut lockfile, context);
 
         self.save_fetch_lockfile(context, &mut lockfile, &packages_before, installed_count)?;
 
-        Self::print_install_summary(installed_count, failed_count)
+        Self::print_install_summary(installed_count, failed_count, &deps_dir, &project_dir)
     }
 
     fn print_workspace_notice(current_dir: &Path) {
@@ -313,6 +352,7 @@ impl FetchCommand {
     fn print_dependencies(
         deps_to_install: &[&DependencyConfig],
         existing_lockfile: Option<&Lockfile>,
+        overlay_variants: &[String],
     ) {
         println!(
             "\nFound {} dependency(ies) to install:",
@@ -321,7 +361,7 @@ impl FetchCommand {
         for dep in deps_to_install {
             // Show locked version if available
             if let Some(lockfile) = existing_lockfile {
-                if let Some(locked) = lockfile.get_package(&dep.name, &[]) {
+                if let Some(locked) = lockfile.get_package(&dep.name, overlay_variants) {
                     println!("  - {} (locked: {})", dep.name, locked.version);
                     continue;
                 }
@@ -335,6 +375,8 @@ impl FetchCommand {
         dependencies: &[DependencyConfig],
         project_dir: &Path,
         ccgo_home: &Path,
+        deps_dir: &Path,
+        overlay_variants: &[String],
     ) -> DependencyGraph {
         // Resolve transitive dependencies with conflict strategy
         let strategy: VersionConflictStrategy = self.conflict_strategy.into();
@@ -343,6 +385,8 @@ impl FetchCommand {
             project_dir,
             ccgo_home,
             strategy,
+            deps_dir,
+            overlay_variants,
         ) {
             Ok(graph) => {
                 // Show dependency tree
@@ -437,11 +481,12 @@ impl FetchCommand {
         &self,
         existing_lockfile: Option<&Lockfile>,
         dependencies: &[DependencyConfig],
+        overlay_variants: &[String],
     ) -> Result<()> {
         // Check for outdated dependencies in locked mode
         if self.locked {
             if let Some(lockfile) = existing_lockfile {
-                let outdated = lockfile.check_outdated(dependencies, &[]);
+                let outdated = lockfile.check_outdated(dependencies, overlay_variants);
                 if !outdated.is_empty() {
                     bail!(
                         "Dependencies have changed since lockfile was generated.\n\
@@ -469,8 +514,8 @@ impl FetchCommand {
         let registries = &mut *context.registries;
         println!("\n📦 Installing {}...", dep.name);
 
-        let deps_dir = project_dir.join(".ccgo").join("deps");
-        fs::create_dir_all(&deps_dir).context("Failed to create .ccgo/deps directory")?;
+        let deps_dir = context.deps_dir;
+        fs::create_dir_all(deps_dir).context("Failed to create dependency directory")?;
 
         let install_path = deps_dir.join(&dep.name);
 
@@ -513,12 +558,14 @@ impl FetchCommand {
     ) -> (usize, usize) {
         let mut installed_count = 0;
         let mut failed_count = 0;
+        let overlay_variants: Vec<String> = context.overlay_variants.to_vec();
         for dep in deps_to_process {
             // Get locked info if available
-            let locked_pkg = lockfile.get_package(&dep.name, &[]).cloned();
+            let locked_pkg = lockfile.get_package(&dep.name, &overlay_variants).cloned();
 
             match self.install_dependency(dep, context, locked_pkg.as_ref()) {
-                Ok(locked_package) => {
+                Ok(mut locked_package) => {
+                    locked_package.variants = overlay_variants.clone();
                     context.completed.push(dep.name.clone());
                     installed_count += 1;
                     lockfile.upsert_package(locked_package);
@@ -556,13 +603,19 @@ impl FetchCommand {
         Ok(())
     }
 
-    fn print_install_summary(installed_count: usize, failed_count: usize) -> Result<()> {
+    fn print_install_summary(
+        installed_count: usize,
+        failed_count: usize,
+        deps_dir: &Path,
+        project_dir: &Path,
+    ) -> Result<()> {
         // Summary
         println!("\n{}", "=".repeat(80));
         println!("Installation Summary");
         println!("{}", "=".repeat(80));
         println!("\n✓ Successfully installed: {}", installed_count);
-        println!("  Dependencies installed to: .ccgo/deps/");
+        let display = deps_dir.strip_prefix(project_dir).unwrap_or(deps_dir);
+        println!("  Dependencies installed to: {}/", display.display());
         if failed_count > 0 {
             println!("✗ Failed: {}", failed_count);
         }
@@ -1613,7 +1666,6 @@ impl FetchCommand {
         _verbose: bool,
         registries: &mut RegistrySession,
     ) -> Result<usize> {
-        let _project_guard = installation::lock_project(member_path)?;
         // Load member's CCGO.toml
         let config_path = member_path.join("CCGO.toml");
         if !config_path.exists() {
@@ -1621,7 +1673,12 @@ impl FetchCommand {
         }
 
         let config = CcgoConfig::load_from(&config_path)?;
-        let dependencies = &config.dependencies;
+        let effective = config.effective_dependencies(&self.variant)?;
+        let deps_dir = effective.deps_dir(member_path);
+        let dependencies = &effective.deps;
+        let overlay_variants = &effective.overlay_variants;
+
+        let _project_guard = installation::lock_project(member_path, &deps_dir)?;
 
         if dependencies.is_empty() {
             return Ok(0);
@@ -1639,14 +1696,23 @@ impl FetchCommand {
             );
         }
 
-        self.validate_locked_dependencies(existing_lockfile.as_ref(), dependencies)?;
+        self.validate_locked_dependencies(
+            existing_lockfile.as_ref(),
+            dependencies,
+            overlay_variants,
+        )?;
 
-        let deps_dir = member_path.join(".ccgo").join("deps");
-        fs::create_dir_all(&deps_dir).context("Failed to create .ccgo/deps directory")?;
+        fs::create_dir_all(&deps_dir).context("Failed to create dependency directory")?;
 
         let mut lockfile = existing_lockfile.unwrap_or_else(Lockfile::new);
         let packages_before = lockfile.packages.clone();
-        let dependency_graph = self.resolve_install_graph(dependencies, member_path, ccgo_home);
+        let dependency_graph = self.resolve_install_graph(
+            dependencies,
+            member_path,
+            ccgo_home,
+            &deps_dir,
+            overlay_variants,
+        );
         let selected: Vec<_> = dependencies.iter().collect();
         let install_order = Self::installation_order(&dependency_graph, &selected);
         let deps_to_process =
@@ -1657,6 +1723,8 @@ impl FetchCommand {
             config: &config,
             registries,
             completed: Vec::new(),
+            deps_dir: &deps_dir,
+            overlay_variants,
         };
         let (installed_count, failed_count) =
             self.install_batch(&deps_to_process, &mut lockfile, context);
@@ -1689,6 +1757,85 @@ impl FetchCommand {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn oversea_config() -> CcgoConfig {
+        CcgoConfig::parse(
+            r#"
+[package]
+name = "probe"
+version = "1.0.0"
+
+[[dependencies]]
+name = "base-only"
+version = "1.0.0"
+
+[[dependencies]]
+name = "lib"
+version = "1.0.0"
+path = "lib-v1"
+
+[variants.oversea]
+remove = ["base-only"]
+
+[[variants.oversea.dependencies]]
+name = "lib"
+version = "2.0.0"
+path = "lib-v2"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn variant_slug_scopes_install_destination() {
+        let cfg = oversea_config();
+        let project_root = Path::new("/proj");
+
+        let oversea = cfg
+            .effective_dependencies(&["oversea".to_string()])
+            .unwrap();
+        assert_eq!(oversea.overlay_variants, vec!["oversea".to_string()]);
+        assert_eq!(
+            oversea.deps_dir(project_root),
+            Path::new("/proj/.ccgo/variant-deps/oversea")
+        );
+        assert_eq!(
+            oversea.deps_dir(project_root).join("lib"),
+            Path::new("/proj/.ccgo/variant-deps/oversea/lib")
+        );
+
+        // The base selection still installs under `.ccgo/deps`.
+        let base = cfg.effective_dependencies(&[]).unwrap();
+        assert!(base.overlay_variants.is_empty());
+        assert_eq!(base.deps_dir(project_root), Path::new("/proj/.ccgo/deps"));
+    }
+
+    #[test]
+    fn auto_fetch_missing_check_uses_variant_deps_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_root = tmp.path();
+        let cfg = oversea_config();
+
+        let oversea = cfg
+            .effective_dependencies(&["oversea".to_string()])
+            .unwrap();
+        // Only `lib` survives the overlay; `base-only` was removed.
+        assert_eq!(
+            missing_dependencies(project_root, &oversea),
+            vec!["lib".to_string()]
+        );
+
+        // Installing into the variant deps dir satisfies the oversea fetch...
+        std::fs::create_dir_all(project_root.join(".ccgo/variant-deps/oversea/lib")).unwrap();
+        assert!(missing_dependencies(project_root, &oversea).is_empty());
+
+        // ...but a base `.ccgo/deps` install does not.
+        let base = cfg.effective_dependencies(&[]).unwrap();
+        assert_eq!(
+            missing_dependencies(project_root, &base),
+            vec!["base-only".to_string(), "lib".to_string()]
+        );
+    }
 
     #[test]
     fn test_extract_zip_creates_files() {

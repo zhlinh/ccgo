@@ -33,11 +33,18 @@ pub struct DependencyResolver {
     /// Version conflict resolver
     version_resolver: VersionResolver,
     lockfile: Option<crate::lockfile::Lockfile>,
+
+    /// Root directory where installed dependencies live (variant-scoped).
+    deps_dir: PathBuf,
+
+    /// Selected variant overlay (empty = base dependency set).
+    overlay_variants: Vec<String>,
 }
 
 impl DependencyResolver {
     /// Create a new dependency resolver
     pub fn new(project_root: PathBuf, ccgo_home: PathBuf) -> Self {
+        let deps_dir = project_root.join(".ccgo").join("deps");
         Self {
             graph: DependencyGraph::new(),
             visited: HashMap::new(),
@@ -45,6 +52,8 @@ impl DependencyResolver {
             ccgo_home,
             version_resolver: VersionResolver::new(),
             lockfile: None,
+            deps_dir,
+            overlay_variants: Vec::new(),
         }
     }
 
@@ -54,6 +63,7 @@ impl DependencyResolver {
         ccgo_home: PathBuf,
         strategy: ConflictStrategy,
     ) -> Self {
+        let deps_dir = project_root.join(".ccgo").join("deps");
         Self {
             graph: DependencyGraph::new(),
             visited: HashMap::new(),
@@ -61,12 +71,20 @@ impl DependencyResolver {
             ccgo_home,
             version_resolver: VersionResolver::with_strategy(strategy),
             lockfile: None,
+            deps_dir,
+            overlay_variants: Vec::new(),
         }
     }
 
     /// Set the conflict resolution strategy
     pub fn set_strategy(&mut self, strategy: ConflictStrategy) {
         self.version_resolver.set_strategy(strategy);
+    }
+
+    /// Set the variant-scoped install context used to locate installed trees.
+    pub fn set_install_context(&mut self, deps_dir: PathBuf, overlay_variants: Vec<String>) {
+        self.deps_dir = deps_dir;
+        self.overlay_variants = overlay_variants;
     }
 
     /// Resolve all transitive dependencies starting from the given dependencies
@@ -281,6 +299,8 @@ impl DependencyResolver {
                 &spec,
                 &dep.version,
                 self.lockfile.as_ref(),
+                &self.deps_dir,
+                &self.overlay_variants,
             )? {
                 return Ok(path);
             }
@@ -293,9 +313,9 @@ impl DependencyResolver {
                 dep.name
             );
         } else if dep.zip.is_some() {
-            // Zip deps are installed to .ccgo/deps/{name} by ccgo fetch
+            // Zip deps are installed to the variant-scoped deps dir by ccgo fetch
             // Return the expected install path as the resolved location
-            Ok(self.project_root.join(".ccgo").join("deps").join(&dep.name))
+            Ok(self.deps_dir.join(&dep.name))
         } else if !dep.version.is_empty() {
             // "name + version only" — resolve from the packages cache populated
             // by `ccgo install` in the source project.
@@ -385,6 +405,8 @@ pub fn resolve_dependencies(
         project_root,
         ccgo_home,
         ConflictStrategy::default(),
+        &project_root.join(".ccgo").join("deps"),
+        &[],
     )
 }
 
@@ -394,12 +416,15 @@ pub fn resolve_dependencies_with_strategy(
     project_root: &Path,
     ccgo_home: &Path,
     strategy: ConflictStrategy,
+    deps_dir: &Path,
+    overlay_variants: &[String],
 ) -> Result<DependencyGraph> {
     let mut resolver = DependencyResolver::with_strategy(
         project_root.to_path_buf(),
         ccgo_home.to_path_buf(),
         strategy,
     );
+    resolver.set_install_context(deps_dir.to_path_buf(), overlay_variants.to_vec());
     resolver.resolve(dependencies)
 }
 
@@ -805,5 +830,83 @@ path = "../dep_d"
         let graph = result.unwrap();
         // dep_d should only appear once (first version wins for now)
         assert_eq!(graph.nodes().len(), 3); // b, c, d
+    }
+
+    #[test]
+    fn zip_dependency_uses_passed_deps_dir() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let ccgo_home = temp_dir.path().join(".ccgo-home");
+        let deps_dir = project_root.join(".ccgo/variant-deps/oversea");
+
+        let mut resolver = DependencyResolver::new(project_root.to_path_buf(), ccgo_home);
+        resolver.set_install_context(deps_dir.clone(), vec!["oversea".to_string()]);
+
+        let dep = DependencyConfig {
+            name: "lib".to_string(),
+            version: "1.0.0".to_string(),
+            zip: Some("https://example.com/lib.zip".to_string()),
+            ..Default::default()
+        };
+
+        let located = resolver.locate_dependency(&dep).unwrap();
+        assert_eq!(located, deps_dir.join("lib"));
+    }
+
+    #[test]
+    fn git_installed_path_is_scoped_to_variant() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let deps_dir = project_root.join(".ccgo/variant-deps/oversea");
+
+        // A lockfile that only records the *base* entry for the git dep.
+        let mut lockfile = crate::lockfile::Lockfile::new();
+        lockfile.upsert_package(crate::lockfile::LockedPackage {
+            name: "lib".to_string(),
+            variants: vec![],
+            version: "1.0.0".to_string(),
+            source: "git+https://example.com/lib.git#abc123".to_string(),
+            checksum: None,
+            dependencies: vec![],
+            git: Some(crate::lockfile::LockedGitInfo {
+                revision: "abc123".to_string(),
+                branch: None,
+                tag: None,
+                dirty: false,
+            }),
+            installed_at: None,
+            patch: None,
+        });
+
+        let spec = crate::registry::git_cache::GitCacheSpec {
+            name: "lib",
+            url: "https://example.com/lib.git",
+            branch: None,
+            revision: None,
+        };
+
+        // Querying for the oversea variant must not fall back to the base entry.
+        let path = crate::registry::git_cache::installed_path(
+            project_root,
+            &spec,
+            "1.0.0",
+            Some(&lockfile),
+            &deps_dir,
+            &["oversea".to_string()],
+        )
+        .unwrap();
+        assert!(path.is_none());
+
+        // Querying for the base variant returns the (absent) base install path.
+        let path = crate::registry::git_cache::installed_path(
+            project_root,
+            &spec,
+            "1.0.0",
+            Some(&lockfile),
+            &project_root.join(".ccgo/deps"),
+            &[],
+        )
+        .unwrap();
+        assert!(path.is_none());
     }
 }

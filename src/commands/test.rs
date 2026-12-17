@@ -161,7 +161,7 @@ impl TestCommand {
         if self.no_fetch || self.list || (self.run_only && !self.ide_project) {
             return Ok(());
         }
-        crate::commands::fetch::auto_fetch_if_needed(project_root, config, verbose)
+        crate::commands::fetch::auto_fetch_if_needed(project_root, config, &[], verbose)
     }
 
     pub fn execute(self, verbose: bool) -> Result<()> {

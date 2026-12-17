@@ -45,12 +45,15 @@ pub struct GitCheckout {
 
 /// Prefer this project's locked tree over another project's refreshed pointer.
 pub fn installed_path(
-    project: &Path,
+    _project: &Path,
     spec: &GitCacheSpec<'_>,
     version: &str,
     lockfile: Option<&crate::lockfile::Lockfile>,
+    deps_dir: &Path,
+    overlay_variants: &[String],
 ) -> Result<Option<PathBuf>> {
-    let Some(locked) = lockfile.and_then(|lock| lock.get_package(spec.name, &[])) else {
+    let Some(locked) = lockfile.and_then(|lock| lock.get_package(spec.name, overlay_variants))
+    else {
         return Ok(None);
     };
     let (kind, url) = locked.parse_source();
@@ -61,7 +64,7 @@ pub fn installed_path(
     {
         return Ok(None);
     }
-    let path = project.join(".ccgo/deps").join(spec.name);
+    let path = deps_dir.join(spec.name);
     if !path.join(".git").is_dir() {
         return Ok(None);
     }

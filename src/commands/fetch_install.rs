@@ -28,9 +28,12 @@ impl Receipt {
     }
 }
 
-pub(super) fn lock_project(project: &Path) -> Result<crate::registry::cache_access::CacheLock> {
+pub(super) fn lock_project(
+    project: &Path,
+    deps_dir: &Path,
+) -> Result<crate::registry::cache_access::CacheLock> {
     let guard = crate::registry::cache_access::project_lock(project)?;
-    recover(&project.join(".ccgo/deps"))?;
+    recover(deps_dir)?;
     Ok(guard)
 }
 
@@ -179,14 +182,15 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(75), "{output:?}");
-        let guard = lock_project(project).unwrap();
+        let deps_dir = project.join(".ccgo/deps");
+        let guard = lock_project(project, &deps_dir).unwrap();
         assert_eq!(
             fs::read_to_string(destination.join("payload")).unwrap(),
             expected
         );
         assert_eq!(fs::read_dir(project.join(".ccgo/deps")).unwrap().count(), 1);
         drop(guard);
-        let _guard = lock_project(project).unwrap();
+        let _guard = lock_project(project, &deps_dir).unwrap();
         assert_eq!(
             fs::read_to_string(destination.join("payload")).unwrap(),
             expected
@@ -222,6 +226,35 @@ mod tests {
         assert!(recover(&parent).is_err());
         assert!(staging.join("previous").is_dir());
         assert!(!tmp.path().join("outside").exists());
+    }
+
+    #[test]
+    fn lock_project_recovers_custom_deps_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        let deps_dir = project.join(".ccgo/variant-deps/oversea");
+
+        // Simulate a crashed install staged inside the variant-scoped deps dir.
+        let staging = deps_dir.join(".ccgo-install-abandoned");
+        fs::create_dir_all(staging.join("previous")).unwrap();
+        fs::write(
+            staging.join(RECEIPT),
+            br#"{"schema":1,"destination":"lib"}"#,
+        )
+        .unwrap();
+        fs::write(staging.join("previous/payload"), "original").unwrap();
+
+        // Recovery must act on the passed deps_dir, not the hardcoded base dir.
+        let guard = lock_project(project, &deps_dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(deps_dir.join("lib/payload")).unwrap(),
+            "original"
+        );
+        assert!(!staging.exists());
+        drop(guard);
+
+        // The base deps dir was never touched.
+        assert!(!project.join(".ccgo/deps").exists());
     }
 
     #[test]

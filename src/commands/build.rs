@@ -964,7 +964,12 @@ impl BuildCommand {
         self.initialize_performance_report(&project_root, &config, &mut command_timer);
 
         if !self.no_fetch {
-            crate::commands::fetch::auto_fetch_if_needed(&project_root, &config, verbose)?;
+            crate::commands::fetch::auto_fetch_if_needed(
+                &project_root,
+                &config,
+                &self.variant,
+                verbose,
+            )?;
         }
 
         crate::utils::ide::update_ide_ignores(&project_root, config.build_dir_name())?;
@@ -1178,7 +1183,12 @@ impl BuildCommand {
         let package = config.require_package()?.clone();
 
         if !self.no_fetch {
-            crate::commands::fetch::auto_fetch_if_needed(&member_path, &config, verbose)?;
+            crate::commands::fetch::auto_fetch_if_needed(
+                &member_path,
+                &config,
+                &self.variant,
+                verbose,
+            )?;
         }
 
         let options = self.create_build_options(verbose)?;
