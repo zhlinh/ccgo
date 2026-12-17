@@ -33,11 +33,13 @@
 
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+
+use super::variants::VariantConfig;
 
 /// Root configuration from CCGO.toml
 ///
@@ -93,6 +95,14 @@ pub struct CcgoConfig {
     /// Features configuration
     #[serde(default)]
     pub features: FeaturesConfig,
+
+    /// Variant dependency overlays (`[variants.<name>]`), keyed by variant name.
+    ///
+    /// Each overlay can add/remove dependencies and replace same-named base
+    /// dependencies with a different version/source/linkage. Selected via
+    /// `--variant <name>`. Names must match `[A-Za-z0-9_-]+`.
+    #[serde(default)]
+    pub variants: BTreeMap<String, VariantConfig>,
 
     /// Build configuration
     pub build: Option<BuildConfig>,
@@ -615,7 +625,7 @@ pub struct AppConfig {
 /// android.linkage_on_shared = "static-embedded"
 /// android.linkage_on_static = "static-external"
 /// ```
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct PlatformLinkageConfig {
     pub linkage: Option<Linkage>,
     pub linkage_on_shared: Option<Linkage>,
@@ -682,7 +692,7 @@ impl TryFrom<String> for Linkage {
 }
 
 /// Dependency configuration from [[dependencies]] array
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct DependencyConfig {
     /// Dependency name
     pub name: String,
@@ -1675,6 +1685,9 @@ impl CcgoConfig {
             check_plat!(platforms.linux.as_ref(), "linux");
             check_plat!(platforms.windows.as_ref(), "windows");
         }
+
+        // Validate [variants.*] names, dependency fields, and features.
+        config.validate_variants()?;
 
         Ok(config)
     }
