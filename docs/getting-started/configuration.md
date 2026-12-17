@@ -510,6 +510,87 @@ ccgo build android --no-default-features
 ccgo build android --no-default-features --features network
 ```
 
+## Variant Dependency Overlays
+
+`--variant` serves two roles: it selects a `[variants.<name>]` dependency
+overlay, and it still suffixes archive/component names. `-F`/`--features` is
+separate — it only emits `CCGO_FEATURE_*` compile macros and never pulls in a
+variant.
+
+### Declaring a variant
+
+```toml
+[[dependencies]]
+name = "shared"
+version = "1.0.0"
+path = "../shared-base"
+
+[[dependencies]]
+name = "common"
+version = "1.0.0"
+path = "../common"
+
+[features]
+oversea = []
+
+[variants.oversea]
+remove = ["common"]        # drop a base dependency
+features = ["oversea"]     # merge a compile feature (must exist in [features])
+
+[[variants.oversea.dependencies]]
+name = "shared"            # replace the base `shared` in place
+version = "1.0.0"
+path = "../shared-oversea"
+```
+
+A `[variants.<name>]` block has three fields, all optional:
+
+| Field | Type | Effect |
+|---|---|---|
+| `features` | `String[]` | Extra compile features merged when the variant is selected. Each must be declared in `[features]`. |
+| `remove` | `String[]` | Dependency names removed from the effective list before `dependencies` is applied. |
+| `[[variants.<name>.dependencies]]` | `DependencyConfig[]` | Same schema as `[[dependencies]]`; a same-named base entry is replaced in place, a new name is appended. |
+
+### Overlay and ordering rules
+
+- Selected variants are deduplicated and applied in **name-sorted order**, so
+  `--variant a,b` and `--variant b,a` produce the identical dependency set and
+  isolation key.
+- Each variant first applies `remove`, then its `dependencies`
+  (replace-in-place or append).
+- A `--variant` with no matching `[variants.<name>]` block (a pure
+  archive-naming variant) leaves the base dependencies untouched.
+- Selecting a variant does **not** imply its name as a feature; use
+  `[variants.<name>].features` explicitly.
+
+### Isolation and lockfile v2
+
+A variant overlay installs into a dedicated root instead of the base paths:
+
+- Dependencies: `.ccgo/variant-deps/<slug>/<name>/` (base stays `.ccgo/deps/<name>/`)
+- Vendor: `vendor/.variants/<slug>/<name>/` (base stays `vendor/<name>/`)
+
+`<slug>` is the sorted, deduplicated overlay list joined with `+`
+(e.g. `alpha+oversea`), so different selections coexist without clobbering each
+other. `CCGO.lock` is version 2 and records a `variants = [...]` field on
+variant-scoped packages; base entries omit it. `third_party/` is a manual
+library directory and is unaffected by variant overlays.
+
+### CLI flags
+
+`--variant` (comma-separated, repeatable) is available on `fetch`, `build`,
+`check`, `test`, `run`, `bench`, `package`, `update`, `vendor`, and `tree`.
+
+```bash
+ccgo fetch --variant oversea
+ccgo build android --variant oversea,alpha
+ccgo check --variant oversea
+ccgo tree --variant oversea
+```
+
+`ccgo fetch --locked --variant oversea` validates only the selected overlay's
+lockfile entries.
+
 ## Test Configuration
 
 ### Test Settings

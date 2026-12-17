@@ -282,6 +282,83 @@ ccgo build --no-default-features
 ccgo build --no-default-features --features network
 ```
 
+## 变体依赖覆盖
+
+`[variants.<name>]` 块让 `--variant <name>` 在不改动基础 `[[dependencies]]` 的
+前提下切换有效依赖集合：
+
+```toml
+[[dependencies]]
+name = "shared"
+version = "1.0.0"
+path = "../shared-base"
+
+[[dependencies]]
+name = "common"
+version = "1.0.0"
+path = "../common"
+
+[features]
+oversea = []
+
+[variants.oversea]
+remove = ["common"]        # 删除一个基础依赖
+features = ["oversea"]     # 合并一个编译特性（必须在 [features] 中已声明）
+
+[[variants.oversea.dependencies]]
+name = "shared"            # 原位替换基础 `shared`
+version = "1.0.0"
+path = "../shared-oversea"
+```
+
+`[variants.<name>]` 块包含三个字段，均为可选：
+
+| 字段 | 类型 | 作用 |
+|---|---|---|
+| `features` | `String[]` | 选中该变体时合并的额外编译特性。 |
+| `remove` | `String[]` | 在应用 `dependencies` 之前，从有效列表中移除的依赖名。 |
+| `[[variants.<name>.dependencies]]` | `DependencyConfig[]` | 与 `[[dependencies]]` 相同的 schema；同名基础条目原位替换，新名称追加到末尾。 |
+
+### 排序与覆盖规则
+
+- 选中的变体会去重，并按 **名称字典序** 应用，因此 `--variant a,b` 与
+  `--variant b,a` 产生完全相同的有效依赖集合和隔离键。
+- 每个变体先执行 `remove`，再执行其 `dependencies`（原位替换或追加）。
+- 没有对应 `[variants.<name>]` 块的 `--variant`（纯归档命名变体）不会改变
+  基础依赖。
+- 选中某个变体并**不会**隐式把变体名当作特性；需要时请显式使用
+  `[variants.<name>].features`。`-F`/`--features` 只生成 `CCGO_FEATURE_*`
+  编译宏。
+
+### 隔离与 lockfile v2
+
+变体覆盖层会安装到专用目录，而不是基础路径：
+
+- 依赖：`.ccgo/variant-deps/<slug>/<name>/`（基础仍为 `.ccgo/deps/<name>/`）
+- Vendor：`vendor/.variants/<slug>/<name>/`（基础仍为 `vendor/<name>/`）
+
+`<slug>` 是排序去重后的覆盖列表用 `+` 连接（例如 `alpha+oversea`），因此不同
+选择可以并存而互不覆盖。`CCGO.lock` 为 version 2，并在变体作用域内的包上记录
+`variants = [...]` 字段；基础条目省略该字段。`third_party/` 是手工库目录，不受
+变体覆盖影响。
+
+### CLI 标志
+
+`--variant`（逗号分隔、可重复）在 `fetch`、`build`、`check`、`test`、`run`、
+`bench`、`package`、`update`、`vendor` 和 `tree` 上均可用：
+
+```bash
+ccgo fetch --variant oversea
+ccgo build android --variant oversea,alpha
+ccgo check --variant oversea
+ccgo tree --variant oversea
+```
+
+`ccgo fetch --locked --variant oversea` 只校验所选覆盖层的 lockfile 条目。
+
+> **注意：** `ccgo run --bin` 构建的是独立 CMake 工程，不会消费所选的变体/特性；
+> 该标志仅为 CLI 一致性而接受。
+
 ## 平台特定依赖
 
 ### 条件依赖

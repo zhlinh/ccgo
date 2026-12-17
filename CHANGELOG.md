@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+* **Variant-scoped dependency overlays** (`[variants.<name>]` in CCGO.toml):
+  `--variant <name>` now selects a dependency overlay on top of the base
+  `[[dependencies]]` — remove base deps, add new ones, or replace a
+  same-named dep with a different version/source/linkage — in addition to
+  its existing archive-naming role. Multiple variants compose in
+  name-sorted order, so the effective dependency set is independent of CLI
+  order. `[variants.<name>].features` merges compile features into
+  `CCGO_FEATURE_*` (a variant is never implicitly turned into a feature).
+
+      [variants.oversea]
+      remove = ["foundrycomm"]
+      features = ["oversea"]
+
+      [[variants.oversea.dependencies]]
+      name = "netcomm"
+      version = "0.0.104"
+      registry = "mna"
+
+  Overlay installs are isolated per selection: dependencies go to
+  `.ccgo/variant-deps/<slug>/<name>/` and vendored copies to
+  `vendor/.variants/<slug>/<name>/` (base uses `.ccgo/deps` / `vendor`),
+  where `<slug>` is the sorted deduplicated variant list joined with `+`.
+  `CCGO.lock` is bumped to version 2 and records a `variants = [...]`
+  field on variant-scoped packages. `--variant` is now accepted by
+  `fetch`, `build`, `check`, `test`, `run`, `bench`, `package`, `update`,
+  `vendor`, and `tree`; `third_party/` is unchanged.
+
 * **`ccgo yank`** (top-level command, parallel to `ccgo publish`): flips
   the `yanked` flag on an existing `VersionEntry` in a registry index
   repo. Default target is the package described by the local CCGO.toml;

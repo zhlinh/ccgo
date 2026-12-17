@@ -196,6 +196,44 @@
 
 
 # ============================================================
+# [variants.<name>] — Variant-scoped dependency overlays
+#
+# `--variant <name>` selects a [variants.<name>] block that overlays the base
+# [[dependencies]]: remove base deps, add new ones, or replace a same-named
+# dep with a different version/source/linkage. Multiple variants compose in
+# name-sorted order, so the effective dependency set is independent of CLI
+# order.
+#
+# `--variant` also keeps its archive-naming role. `-F`/`--features` is
+# separate: it only emits CCGO_FEATURE_* compile macros. A variant is NOT
+# implicitly turned into a feature — declare one explicitly in `features`
+# (below) if the variant should also drive a compile macro.
+# ============================================================
+
+# [variants.oversea]
+
+# Optional: compile features merged into the build when this variant is
+# selected. Each must be declared in [features] above.
+# features = ["oversea"]
+
+# Optional: dependency names to remove from the effective list before this
+# variant's own dependencies are applied.
+# remove = ["foundrycomm"]
+
+# Same fields as [[dependencies]] (name, version, git/path/zip, linkage, ...).
+# A same-named base entry is replaced in place; a new name is appended.
+# [[variants.oversea.dependencies]]
+# name = "netcomm"
+# version = "0.0.104"
+# registry = "mna"
+
+# Select the overlay on any dependency/building command (comma-separated):
+#   ccgo fetch --variant oversea
+#   ccgo build android --variant oversea
+#   ccgo check --variant oversea
+
+
+# ============================================================
 # Platform configurations
 # All platform sections live under [platforms.<name>].
 # Supported platforms: android, ios, macos, windows, linux, ohos
