@@ -200,8 +200,9 @@ impl Lockfile {
         content.push_str("# It is not intended for manual editing.\n");
         content.push_str("# Regenerate with: ccgo fetch\n\n");
 
-        // Version
-        content.push_str(&format!("version = {}\n\n", self.version));
+        // Version — normalize on write so a re-saved v1 lockfile is upgraded to
+        // the current format (fetch loads a v1 file, upserts, and saves v2).
+        content.push_str(&format!("version = {}\n\n", LOCKFILE_VERSION));
 
         // Metadata
         content.push_str("[metadata]\n");
@@ -587,6 +588,42 @@ mod tests {
         assert!(lockfile
             .check_outdated(&[dep("x", "1.0.0")], &[])
             .is_empty());
+    }
+
+    #[test]
+    fn v1_lockfile_re_saved_is_upgraded_to_v2() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(LOCKFILE_NAME);
+        std::fs::write(
+            &path,
+            "version = 1\n\n[[package]]\nname = \"x\"\nversion = \"1.0.0\"\nsource = \"registry+x@1.0.0\"\n",
+        )
+        .unwrap();
+
+        let mut lockfile = Lockfile::load_from(&path)
+            .unwrap()
+            .expect("v1 lockfile should load");
+        assert_eq!(lockfile.version, 1);
+
+        // A fetch over the base entry adds a variant-scoped entry and re-saves.
+        lockfile.upsert_package(package("x", "2.0.0", &["oversea"]));
+        lockfile.save_to(&path).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("version = 2"), "got: {content}");
+        assert!(!content.contains("version = 1"), "got: {content}");
+
+        // Base entry preserved alongside the variant entry, still distinguishable.
+        let loaded = Lockfile::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.packages.len(), 2);
+        assert_eq!(loaded.get_package("x", &[]).unwrap().version, "1.0.0");
+        assert_eq!(
+            loaded
+                .get_package("x", &["oversea".to_string()])
+                .unwrap()
+                .version,
+            "2.0.0"
+        );
     }
 
     #[test]
