@@ -57,6 +57,99 @@ const FIND_DEPS_EXPLICIT_ROOTS_NEW: &str = r#"    if(NOT DEFINED CCGO_VENDOR_DIR
         "${PROJECT_ROOT}/third_party"   # Manual third-party libraries (lowest priority)
     )"#;
 
+// Root.CMakeLists.txt.in used to re-glob the raw dependency directories and
+// link every directory it found. That bypassed CCGO_DEPS_DIR / CCGO_VENDOR_DIR,
+// so variant-only deps were discovered (by find_ccgo_dependencies) but never
+// linked, and base deps were re-linked even when a variant overlay removed
+// them. The linking loops now iterate CCGO_DEPENDENCY_NAMES (the effective
+// discovered set), so the cached template must be migrated in place.
+const ROOT_LINK_STATIC_OLD: &str = r#"            file(GLOB CCGO_DEP_DIRS "${CMAKE_SOURCE_DIR}/.ccgo/deps/*" "${CMAKE_SOURCE_DIR}/vendor/*" "${CMAKE_SOURCE_DIR}/third_party/*")
+            foreach(CCGO_DEP_DIR ${CCGO_DEP_DIRS})
+                if(IS_DIRECTORY "${CCGO_DEP_DIR}")
+                    get_filename_component(CCGO_DEP_NAME ${CCGO_DEP_DIR} NAME)
+                    string(TOUPPER ${CCGO_DEP_NAME} CCGO_DEP_NAME_UPPER)
+
+                    if(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_INCLUDE_DIRS)
+                        target_include_directories(${STATIC_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_INCLUDE_DIRS})
+                    endif()
+
+                    if(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES)
+                        target_link_libraries(${STATIC_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES})
+                    elseif(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES)
+                        target_link_libraries(${STATIC_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES})
+                    endif()
+                endif()
+            endforeach()"#;
+const ROOT_LINK_STATIC_NEW: &str = r#"            foreach(CCGO_DEP_NAME IN LISTS CCGO_DEPENDENCY_NAMES)
+                string(TOUPPER ${CCGO_DEP_NAME} CCGO_DEP_NAME_UPPER)
+
+                if(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_INCLUDE_DIRS)
+                    target_include_directories(${STATIC_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_INCLUDE_DIRS})
+                endif()
+
+                if(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES)
+                    target_link_libraries(${STATIC_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES})
+                elseif(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES)
+                    target_link_libraries(${STATIC_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES})
+                endif()
+            endforeach()"#;
+const ROOT_LINK_SHARED_OLD: &str = r#"            file(GLOB CCGO_DEP_DIRS "${CMAKE_SOURCE_DIR}/.ccgo/deps/*" "${CMAKE_SOURCE_DIR}/vendor/*" "${CMAKE_SOURCE_DIR}/third_party/*")
+            foreach(CCGO_DEP_DIR ${CCGO_DEP_DIRS})
+                if(IS_DIRECTORY "${CCGO_DEP_DIR}")
+                    get_filename_component(CCGO_DEP_NAME ${CCGO_DEP_DIR} NAME)
+                    string(TOUPPER ${CCGO_DEP_NAME} CCGO_DEP_NAME_UPPER)
+
+                    if(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_INCLUDE_DIRS)
+                        target_include_directories(${SHARED_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_INCLUDE_DIRS})
+                    endif()
+
+                    # Per-dep linkage: ccgo build passes a hint via
+                    # CCGO_DEPENDENCY_<NAME>_LINKAGE. Honor it when the
+                    # requested form is available; fall back with a STATUS
+                    # message when it's not.
+                    set(_linkage "${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_LINKAGE}")
+                    if(_linkage STREQUAL "static-embedded" AND CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES)
+                        target_link_libraries(${SHARED_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES})
+                        message(STATUS "[ccgo] ${CCGO_DEP_NAME}: linkage=static-embedded (.a archived into target)")
+                    elseif(_linkage STREQUAL "shared-external" AND CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES)
+                        target_link_libraries(${SHARED_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES})
+                        message(STATUS "[ccgo] ${CCGO_DEP_NAME}: linkage=shared-external (DT_NEEDED to dep.so)")
+                    elseif(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES)
+                        target_link_libraries(${SHARED_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES})
+                        message(STATUS "[ccgo] ${CCGO_DEP_NAME}: linkage=shared-external (auto, no hint)")
+                    elseif(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES)
+                        target_link_libraries(${SHARED_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES})
+                        message(STATUS "[ccgo] ${CCGO_DEP_NAME}: linkage=static-embedded (auto, no .so available)")
+                    endif()
+                endif()
+            endforeach()"#;
+const ROOT_LINK_SHARED_NEW: &str = r#"            foreach(CCGO_DEP_NAME IN LISTS CCGO_DEPENDENCY_NAMES)
+                string(TOUPPER ${CCGO_DEP_NAME} CCGO_DEP_NAME_UPPER)
+
+                if(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_INCLUDE_DIRS)
+                    target_include_directories(${SHARED_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_INCLUDE_DIRS})
+                endif()
+
+                # Per-dep linkage: ccgo build passes a hint via
+                # CCGO_DEPENDENCY_<NAME>_LINKAGE. Honor it when the
+                # requested form is available; fall back with a STATUS
+                # message when it's not.
+                set(_linkage "${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_LINKAGE}")
+                if(_linkage STREQUAL "static-embedded" AND CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES)
+                    target_link_libraries(${SHARED_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES})
+                    message(STATUS "[ccgo] ${CCGO_DEP_NAME}: linkage=static-embedded (.a archived into target)")
+                elseif(_linkage STREQUAL "shared-external" AND CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES)
+                    target_link_libraries(${SHARED_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES})
+                    message(STATUS "[ccgo] ${CCGO_DEP_NAME}: linkage=shared-external (DT_NEEDED to dep.so)")
+                elseif(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES)
+                    target_link_libraries(${SHARED_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES})
+                    message(STATUS "[ccgo] ${CCGO_DEP_NAME}: linkage=shared-external (auto, no hint)")
+                elseif(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES)
+                    target_link_libraries(${SHARED_TARGET} PRIVATE ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES})
+                    message(STATUS "[ccgo] ${CCGO_DEP_NAME}: linkage=static-embedded (auto, no .so available)")
+                endif()
+            endforeach()"#;
+
 // Precise edits update built-in behavior without replacing cached user customizations.
 const TEMPLATE_COMPATIBILITY_EDITS: &[(&str, &[(&str, &str)])] = &[
     ("template/Root.CMakeLists.txt.in", &[
@@ -64,6 +157,8 @@ const TEMPLATE_COMPATIBILITY_EDITS: &[(&str, &[(&str, &str)])] = &[
          "            ${GOOGLETEST_NAME}\n            PRIVATE\n            ${TARGET_SRC_LINKS}"),
         ("    set_property(TARGET ${GOOGLETEST_NAME} PROPERTY LINKER_LANGUAGE \"CXX\")",
          "    # Use the discovered dependencies, including binary SDKs in .ccgo/deps/.\n    foreach(CCGO_TEST_DEPENDENCY IN LISTS CCGO_DEPENDENCY_NAMES)\n        ccgo_link_dependency(${GOOGLETEST_NAME} \"${CCGO_TEST_DEPENDENCY}\")\n    endforeach()\n    set_property(TARGET ${GOOGLETEST_NAME} PROPERTY LINKER_LANGUAGE \"CXX\")"),
+        (ROOT_LINK_STATIC_OLD, ROOT_LINK_STATIC_NEW),
+        (ROOT_LINK_SHARED_OLD, ROOT_LINK_SHARED_NEW),
     ]),
     ("FindCCGODependencies.cmake", &[
         ("    # Parse CCGO_DEPENDENCY_LINKAGES (passed by ccgo build) into per-dep variables.",
@@ -424,6 +519,17 @@ fn is_templates_current(cmake_dir: &Path) -> bool {
     // header comment also mentions the names.
     if let Ok(content) = fs::read_to_string(cmake_dir.join("FindCCGODependencies.cmake")) {
         if !normalize_line_endings(&content).contains(FIND_DEPS_EXPLICIT_ROOTS_NEW) {
+            return false;
+        }
+    }
+
+    // The root template's dependency-linking loops must iterate the discovered
+    // CCGO_DEPENDENCY_NAMES so variant overlays (CCGO_DEPS_DIR / CCGO_VENDOR_DIR)
+    // are honored. A cached copy that still re-globs the base directories must
+    // be refreshed (normally patched in place by migrate_cached_templates).
+    if let Ok(content) = fs::read_to_string(cmake_dir.join("template/Root.CMakeLists.txt.in")) {
+        let content = normalize_line_endings(&content);
+        if content.contains(ROOT_LINK_STATIC_OLD) || content.contains(ROOT_LINK_SHARED_OLD) {
             return false;
         }
     }
@@ -844,5 +950,133 @@ message(STATUS "NAMES=${CCGO_DEPENDENCY_NAMES}")
         let stale = current.replace(FIND_DEPS_EXPLICIT_ROOTS_NEW, FIND_DEPS_EXPLICIT_ROOTS_OLD);
         fs::write(&path, &stale).unwrap();
         assert!(!is_templates_current(dir.path()));
+    }
+
+    #[test]
+    fn root_template_links_discovered_dependency_names() {
+        // All 10 dependency-linking loops (5 static, 5 shared) must iterate the
+        // discovered CCGO_DEPENDENCY_NAMES rather than re-glob the base
+        // dependency directories. Re-globbing would bypass CCGO_DEPS_DIR /
+        // CCGO_VENDOR_DIR and re-link base deps a variant overlay removed.
+        let template = normalize_line_endings(TEMPLATE_ROOT_CMAKELISTS);
+        assert_eq!(
+            template
+                .matches("foreach(CCGO_DEP_NAME IN LISTS CCGO_DEPENDENCY_NAMES)")
+                .count(),
+            10,
+            "expected all 10 dependency-linking loops to iterate CCGO_DEPENDENCY_NAMES"
+        );
+        assert!(
+            !template.contains("file(GLOB CCGO_DEP_DIRS"),
+            "root template must not re-glob the base dependency directories"
+        );
+        assert!(!template.contains(ROOT_LINK_STATIC_OLD));
+        assert!(!template.contains(ROOT_LINK_SHARED_OLD));
+    }
+
+    #[test]
+    fn root_template_link_loop_links_variant_not_base() {
+        // Reproduce the root template's dependency-linking loop against the
+        // shipped FindCCGODependencies.cmake and prove that with an explicit
+        // CCGO_DEPS_DIR / CCGO_VENDOR_DIR a variant-only dep is linked while a
+        // base-only dep is not, and third_party stays linked.
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+
+        for (name, rel) in [
+            ("base-only", ".ccgo/deps/base-only"),
+            ("variant-only", ".ccgo/variant-deps/oversea/variant-only"),
+            ("manual", "third_party/manual"),
+        ] {
+            let root = project.join(rel);
+            fs::create_dir_all(root.join("include")).unwrap();
+            fs::create_dir_all(root.join("lib/linux/static")).unwrap();
+            fs::write(root.join(format!("lib/linux/static/lib{name}.a")), b"!<arch>\n").unwrap();
+        }
+
+        fs::write(
+            project.join("FindCCGODependencies.cmake"),
+            FIND_CCGO_DEPENDENCIES,
+        )
+        .unwrap();
+
+        // Same loop body as Root.CMakeLists.txt.in, writing the resolved static
+        // libraries for each discovered dep at configure time.
+        fs::write(
+            project.join("CMakeLists.txt"),
+            r#"
+cmake_minimum_required(VERSION 3.15)
+project(variant_link_probe NONE)
+set(CMAKE_SYSTEM_NAME Linux)
+include("${CMAKE_CURRENT_LIST_DIR}/FindCCGODependencies.cmake")
+find_ccgo_dependencies()
+set(LINKED "")
+foreach(CCGO_DEP_NAME IN LISTS CCGO_DEPENDENCY_NAMES)
+    string(TOUPPER ${CCGO_DEP_NAME} CCGO_DEP_NAME_UPPER)
+    if(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES)
+        list(APPEND LINKED ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_STATIC_LIBRARIES})
+    elseif(CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES)
+        list(APPEND LINKED ${CCGO_DEPENDENCY_${CCGO_DEP_NAME_UPPER}_SHARED_LIBRARIES})
+    endif()
+endforeach()
+file(WRITE "${CMAKE_BINARY_DIR}/linked.txt" "${LINKED}")
+"#,
+        )
+        .unwrap();
+
+        let variant = std::process::Command::new("cmake")
+            .arg("-S")
+            .arg(project)
+            .arg("-B")
+            .arg(project.join("build"))
+            .arg(format!(
+                "-DCCGO_DEPS_DIR={}",
+                project.join(".ccgo/variant-deps/oversea").display()
+            ))
+            .arg(format!(
+                "-DCCGO_VENDOR_DIR={}",
+                project.join("vendor/.variants/oversea").display()
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            variant.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&variant.stdout),
+            String::from_utf8_lossy(&variant.stderr)
+        );
+        let linked = fs::read_to_string(project.join("build/linked.txt")).unwrap();
+        assert!(linked.contains("variant-only"), "{linked}");
+        assert!(linked.contains("manual"), "third_party must stay linked: {linked}");
+        assert!(!linked.contains("base-only"), "base-only must not be linked: {linked}");
+    }
+
+    #[test]
+    fn stale_root_template_cache_is_refreshed() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = normalize_line_endings(TEMPLATE_ROOT_CMAKELISTS);
+        assert!(current.contains(ROOT_LINK_STATIC_NEW));
+        assert!(current.contains(ROOT_LINK_SHARED_NEW));
+        let mut legacy = current.clone();
+        legacy = legacy.replace(ROOT_LINK_STATIC_NEW, ROOT_LINK_STATIC_OLD);
+        legacy = legacy.replace(ROOT_LINK_SHARED_NEW, ROOT_LINK_SHARED_OLD);
+        assert!(legacy.contains(ROOT_LINK_STATIC_OLD));
+        assert!(legacy.contains(ROOT_LINK_SHARED_OLD));
+
+        let template_dir = dir.path().join("template");
+        fs::create_dir_all(&template_dir).unwrap();
+        let path = template_dir.join("Root.CMakeLists.txt.in");
+        fs::write(&path, &legacy).unwrap();
+
+        migrate_cached_templates(dir.path()).unwrap();
+        assert_eq!(
+            normalize_line_endings(&fs::read_to_string(&path).unwrap()),
+            current
+        );
+        migrate_cached_templates(dir.path()).unwrap();
+        assert_eq!(
+            normalize_line_endings(&fs::read_to_string(&path).unwrap()),
+            current
+        );
     }
 }

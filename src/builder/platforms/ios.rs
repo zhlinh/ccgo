@@ -223,7 +223,7 @@ impl IosBuilder {
         let build_shared = link_type == "shared";
         let cmake_vars = xcode.cmake_variables_for_platform(target.platform())?;
 
-        let mut cmake = CMakeConfig::for_project(ctx, build_dir.clone())
+        let mut cmake = CMakeConfig::for_project(ctx, build_dir.clone())?
             .build_type(if ctx.options.release {
                 BuildType::RelWithDebInfo
             } else {
@@ -564,6 +564,10 @@ impl IosBuilder {
 
         // Add lib name
         cmake_cmd.arg(format!("-DCCGO_LIB_NAME={}", ctx.lib_name()));
+
+        for (name, value) in ctx.dependency_cmake_vars()? {
+            cmake_cmd.arg(format!("-D{}={}", name, value));
+        }
 
         if ctx.options.verbose {
             eprintln!("CMake configure: {:?}", cmake_cmd);

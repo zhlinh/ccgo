@@ -114,6 +114,11 @@ impl CheckCommand {
             ctx.symbol_visibility().to_string(),
         );
 
+        // Add effective dependency/vendor roots (variant overlay aware).
+        for (name, value) in ctx.dependency_cmake_vars()? {
+            cmake = cmake.variable(name, value);
+        }
+
         // Run CMake configure
         if verbose {
             eprintln!("Running CMake configure...");

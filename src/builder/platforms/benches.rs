@@ -72,6 +72,11 @@ impl BenchesBuilder {
             }
         }
 
+        // Add effective dependency/vendor roots (variant overlay aware).
+        for (name, value) in ctx.dependency_cmake_vars()? {
+            flags.push(format!("-D{}={}", name, value));
+        }
+
         Ok(flags)
     }
 

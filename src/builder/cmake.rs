@@ -116,19 +116,19 @@ impl LinkSettings {
 
 impl CMakeConfig {
     /// Adapt an upstream library without adding files to its source tree.
-    pub fn for_project(ctx: &super::BuildContext, build_dir: PathBuf) -> Self {
+    pub fn for_project(ctx: &super::BuildContext, build_dir: PathBuf) -> Result<Self> {
         let label = build_dir
             .strip_prefix(&ctx.ccgo_build_root)
             .unwrap_or(&build_dir)
             .display()
             .to_string();
-        let mut cmake = Self::for_project_inner(ctx, build_dir);
+        let mut cmake = Self::for_project_inner(ctx, build_dir)?;
         cmake.timings = ctx.timings.clone();
         cmake.timing_label = label;
-        cmake
+        Ok(cmake)
     }
 
-    fn for_project_inner(ctx: &super::BuildContext, build_dir: PathBuf) -> Self {
+    fn for_project_inner(ctx: &super::BuildContext, build_dir: PathBuf) -> Result<Self> {
         let platform = ctx.options.target.to_string().to_lowercase();
         let config = ctx.cmake_user_config(&platform);
         let link_settings = LinkSettings {
@@ -136,11 +136,15 @@ impl CMakeConfig {
             options: config.link_options,
             frameworks: config.frameworks,
         };
+        // Select the current effective dependency/vendor roots so
+        // find_ccgo_dependencies() scans exactly the effective set.
+        let dep_vars = ctx.dependency_cmake_vars()?;
         let Some(source) = config.source_dir else {
             let mut cmake = Self::new(ctx.project_root.clone(), build_dir)
                 .directory_options(ctx.project_root.clone(), config.directory_options);
             cmake.link_settings = link_settings;
-            return cmake;
+            cmake = cmake.variables(dep_vars);
+            return Ok(cmake);
         };
         let mut cmake = Self::new(build_dir.join("ccgo-adapter"), build_dir)
             .variable(
@@ -167,7 +171,8 @@ impl CMakeConfig {
         cmake.directory_options = config.directory_options;
         cmake.project_root = ctx.project_root.clone();
         cmake.upstream = true;
-        cmake
+        cmake = cmake.variables(dep_vars);
+        Ok(cmake)
     }
 
     /// Create a new CMake configuration

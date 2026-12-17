@@ -141,12 +141,15 @@ pub fn global_fingerprint_cache() -> PathBuf {
 /// Return the path where the materialize fingerprint for `dep_name` should
 /// be stored.
 ///
-/// Layout: `<cache_base>/<normalised-project-root>/<dep_name>/<platform>_<build_as>.fingerprint`
+/// Layout: `<cache_base>/<normalised-project-root>/<scope>/<dep_name>/<platform>_<build_as>.fingerprint`
 ///
 /// Splitting by project root prevents two projects that happen to share a
-/// dep name from reading each other's fingerprints. Splitting by build_as is
-/// essential when multiple consumers materialise the same path-source dep
-/// with different `--build-as` values concurrently.
+/// dep name from reading each other's fingerprints. `scope` isolates variant
+/// overlays (e.g. `"oversea"`) so a same-named dep of a different version under
+/// `.ccgo/variant-deps/<slug>` never reuses the base fingerprint; an empty
+/// scope is treated as `"default"`. Splitting by build_as is essential when
+/// multiple consumers materialise the same path-source dep with different
+/// `--build-as` values concurrently.
 ///
 /// `platform` must be lowercase. `cache_base` is typically
 /// `global_fingerprint_cache()` in production and a `TempDir` in tests.
@@ -156,10 +159,13 @@ pub fn fingerprint_path(
     dep_name: &str,
     platform: &str,
     build_as: LinkType,
+    scope: &str,
 ) -> PathBuf {
     let normalized = normalize_path_for_cache(project_root);
+    let scope = if scope.is_empty() { "default" } else { scope };
     cache_base
         .join(normalized)
+        .join(scope)
         .join(dep_name)
         .join(format!("{platform}_{build_as}.fingerprint"))
 }
@@ -214,6 +220,8 @@ pub fn materialize_source_deps_inner(
     dep_hints: &[(String, Option<Linkage>)],
     ccgo_bin: &str,
     cache_base: &Path,
+    deps_root: &Path,
+    fingerprint_scope: &str,
 ) -> Result<()> {
     materialize_source_deps_with_msvc(
         project_root,
@@ -223,6 +231,8 @@ pub fn materialize_source_deps_inner(
         dep_hints,
         ccgo_bin,
         cache_base,
+        deps_root,
+        fingerprint_scope,
         None,
         None,
     )
@@ -237,6 +247,8 @@ pub fn materialize_source_deps_with_msvc(
     dep_hints: &[(String, Option<Linkage>)],
     ccgo_bin: &str,
     cache_base: &Path,
+    deps_root: &Path,
+    fingerprint_scope: &str,
     msvc: Option<&crate::config::WindowsMsvcConfig>,
     toolchain: Option<&str>,
 ) -> Result<()> {
@@ -248,6 +260,8 @@ pub fn materialize_source_deps_with_msvc(
         release,
         ccgo_bin,
         cache_base,
+        deps_root,
+        fingerprint_scope,
         msvc,
         toolchain,
     };
@@ -264,6 +278,8 @@ struct MaterializeRequest<'a> {
     release: bool,
     ccgo_bin: &'a str,
     cache_base: &'a Path,
+    deps_root: &'a Path,
+    fingerprint_scope: &'a str,
     msvc: Option<&'a crate::config::WindowsMsvcConfig>,
     toolchain: Option<&'a str>,
 }
@@ -282,6 +298,7 @@ impl MaterializeRequest<'_> {
             dep_name,
             self.platform_lc,
             build_as.clone(),
+            self.fingerprint_scope,
         );
         let fp_now = self.source_fingerprint(&dep_root, dep_name, &build_as)?;
         if self.artifacts_are_current(&dep_root, &fp_path, &fp_now)? {
@@ -331,7 +348,7 @@ impl MaterializeRequest<'_> {
 
     fn check_prebuilt_msvc(&self, dep_name: &str) -> Result<()> {
             if let Some(msvc) = self.msvc {
-                let root = self.project_root.join(".ccgo/deps").join(dep_name);
+                let root = self.deps_root.join(dep_name);
                 let has_msvc = WalkDir::new(root.join("lib/windows"))
                     .into_iter()
                     .flatten()
@@ -349,7 +366,7 @@ impl MaterializeRequest<'_> {
     }
 
     fn source_dep_root(&self, dep_name: &str) -> Option<PathBuf> {
-        let dep_root = self.project_root.join(".ccgo/deps").join(dep_name);
+        let dep_root = self.deps_root.join(dep_name);
         if !dep_root.exists() {
             return None;
         }
@@ -595,6 +612,8 @@ echo library > ccgo_build/release/windows/static/x86_64/msvc-v143-MT/out/leaf.li
                 &hints,
                 bin.to_str().unwrap(),
                 &cache,
+                &root.join(".ccgo/deps"),
+                "default",
                 Some(config),
                 Some("msvc"),
             )
@@ -996,6 +1015,8 @@ mod tests {
             &[("leaf".to_string(), None)],
             ccgo_bin.to_str().unwrap(),
             cache_dir.path(),
+            &deps_dir,
+            "default",
         );
         assert!(
             result.is_ok(),
@@ -1009,8 +1030,14 @@ mod tests {
             "leaf should have produced ccgo_build/ (or legacy cmake_build/) after materialize"
         );
         // hint=None → driver picks build_as=Both → sidecar lives at the Both variant.
-        let fp_expected =
-            fingerprint_path(cache_dir.path(), &consumer, "leaf", "macos", LinkType::All);
+        let fp_expected = fingerprint_path(
+            cache_dir.path(),
+            &consumer,
+            "leaf",
+            "macos",
+            LinkType::All,
+            "default",
+        );
         assert!(
             fp_expected.exists(),
             "fingerprint sidecar should be persisted in cache dir after a successful spawn"
@@ -1050,7 +1077,7 @@ mod tests {
         let build_as = build_as_for_hint(LinkType::All, None);
         let fp = compute_source_fingerprint(&dep_root, build_as.clone()).unwrap();
         write_fingerprint(
-            &fingerprint_path(&cache, &project, "leaf", "macos", build_as.clone()),
+            &fingerprint_path(&cache, &project, "leaf", "macos", build_as.clone(), "default"),
             &fp,
         )
         .unwrap();
@@ -1064,6 +1091,8 @@ mod tests {
             &[("leaf".to_string(), None)],
             sentinel.to_str().unwrap(),
             &cache,
+            &project.join(".ccgo/deps"),
+            "default",
         );
         assert!(
             result.is_ok(),
@@ -1086,7 +1115,7 @@ mod tests {
         // Hint=None → driver picks build_as=Both, so write the sidecar
         // for that variant.
         write_fingerprint(
-            &fingerprint_path(&cache, &project, "leaf", "macos", LinkType::All),
+            &fingerprint_path(&cache, &project, "leaf", "macos", LinkType::All, "default"),
             "stale-fingerprint-0000",
         )
         .unwrap();
@@ -1100,6 +1129,8 @@ mod tests {
             &[("leaf".to_string(), None)],
             sentinel.to_str().unwrap(),
             &cache,
+            &project.join(".ccgo/deps"),
+            "default",
         );
         assert!(
             result.is_err(),
@@ -1127,7 +1158,7 @@ mod tests {
 
         // The driver picks build_as=Both for hint=None, so the sidecar
         // it will write/read lives at the Both variant path.
-        let fp_path = fingerprint_path(&cache, &project, "leaf", "macos", LinkType::All);
+        let fp_path = fingerprint_path(&cache, &project, "leaf", "macos", LinkType::All, "default");
         assert!(
             !fp_path.exists(),
             "test setup invariant: no fingerprint sidecar yet"
@@ -1142,6 +1173,8 @@ mod tests {
             &[("leaf".to_string(), None)],
             sentinel.to_str().unwrap(),
             &cache,
+            &project.join(".ccgo/deps"),
+            "default",
         );
         assert!(
             result.is_ok(),
@@ -1166,7 +1199,7 @@ mod tests {
         let build_as = build_as_for_hint(LinkType::All, None);
         let fp = compute_source_fingerprint(&dep_root, build_as.clone()).unwrap();
         write_fingerprint(
-            &fingerprint_path(&cache, &project, "leaf", "macos", build_as.clone()),
+            &fingerprint_path(&cache, &project, "leaf", "macos", build_as.clone(), "default"),
             &fp,
         )
         .unwrap();
@@ -1183,6 +1216,8 @@ mod tests {
             &[("leaf".to_string(), None)],
             sentinel.to_str().unwrap(),
             &cache,
+            &project.join(".ccgo/deps"),
+            "default",
         );
         assert!(
             result.is_err(),
@@ -1215,6 +1250,8 @@ mod tests {
             &[("binarydep".to_string(), None)],
             sentinel.to_str().unwrap(),
             &cache,
+            &project.join(".ccgo/deps"),
+            "default",
         );
         assert!(
             result.is_ok(),
@@ -1241,10 +1278,80 @@ mod tests {
             &[("ghost".to_string(), None)],
             sentinel.to_str().unwrap(),
             &cache,
+            &project.join(".ccgo/deps"),
+            "default",
         );
         assert!(
             result.is_ok(),
             "missing dep_root must be skipped without spawn; got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn fingerprint_path_isolates_variant_scopes() {
+        let cache = std::path::Path::new("/tmp/cache");
+        let project = std::path::Path::new("/proj");
+        let default_fp = fingerprint_path(cache, project, "leaf", "macos", LinkType::All, "default");
+        let oversea_fp = fingerprint_path(cache, project, "leaf", "macos", LinkType::All, "oversea");
+        assert_ne!(
+            default_fp, oversea_fp,
+            "variant overlay must isolate fingerprints so same-named deps of \
+             different versions never reuse each other's sidecar"
+        );
+        // Empty scope collapses to "default".
+        assert_eq!(
+            fingerprint_path(cache, project, "leaf", "macos", LinkType::All, ""),
+            default_fp
+        );
+        assert!(default_fp.to_string_lossy().contains("default"));
+        assert!(oversea_fp.to_string_lossy().contains("oversea"));
+    }
+
+    #[test]
+    fn materialize_resolves_source_dep_from_variant_root_not_base() {
+        // A source-only dep installed under `.ccgo/variant-deps/<slug>/` must be
+        // materialized from the variant root, and its fingerprint recorded under
+        // the variant scope — never the base `.ccgo/deps` root.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".ccgo/deps")).unwrap();
+        let variant_root = project.join(".ccgo/variant-deps/oversea");
+        let dep = variant_root.join("leaf");
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::create_dir_all(dep.join("lib/macos/static")).unwrap();
+        std::fs::write(dep.join("CCGO.toml"), "[project]\nname=\"x\"\n").unwrap();
+        std::fs::write(dep.join("src/x.cc"), "int x() { return 0; }\n").unwrap();
+        std::fs::write(dep.join("lib/macos/static/libleaf.a"), b"!<arch>\n").unwrap();
+
+        let cache = tmp.path().join("cache");
+        let sentinel = tmp.path().join("does-not-exist");
+
+        let result = materialize_source_deps_inner(
+            &project,
+            "macos",
+            &[],
+            false,
+            &[("leaf".to_string(), None)],
+            sentinel.to_str().unwrap(),
+            &cache,
+            &variant_root,
+            "oversea",
+        );
+        assert!(result.is_ok(), "variant materialize failed: {result:?}");
+
+        let oversea_fp =
+            fingerprint_path(&cache, &project, "leaf", "macos", LinkType::All, "oversea");
+        assert!(
+            oversea_fp.exists(),
+            "variant scope fingerprint should be recorded: {}",
+            oversea_fp.display()
+        );
+
+        let base_fp =
+            fingerprint_path(&cache, &project, "leaf", "macos", LinkType::All, "default");
+        assert!(
+            !base_fp.exists(),
+            "base scope must not record a fingerprint for a variant-only dep"
         );
     }
 }

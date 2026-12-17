@@ -171,7 +171,7 @@ impl OhosBuilder {
             BuildType::Debug
         };
 
-        let cmake = CMakeConfig::for_project(ctx, build_dir.clone())
+        let cmake = CMakeConfig::for_project(ctx, build_dir.clone())?
             .build_type(build_type)
             .install_prefix(install_dir.clone())
             .jobs(ctx.jobs())

@@ -496,11 +496,52 @@ impl BuildContext {
         }
     }
 
+    /// The effective dependency set for the current `--variant` selection.
+    ///
+    /// Single source of truth for what every dependency-consuming path should
+    /// operate on. Empty `overlay_variants` means the base `[[dependencies]]`.
+    pub fn effective_dependencies(&self) -> Result<crate::config::EffectiveDependencies> {
+        self.config.effective_dependencies(&self.options.variants)
+    }
+
+    /// Root directory for installed dependencies: `.ccgo/deps` (base) or
+    /// `.ccgo/variant-deps/<slug>` (variant overlay).
+    pub fn deps_dir(&self) -> Result<PathBuf> {
+        Ok(self.effective_dependencies()?.deps_dir(&self.project_root))
+    }
+
+    /// Root directory for vendored dependencies: `project_root/vendor` (base) or
+    /// `project_root/vendor/.variants/<slug>` (variant overlay).
+    pub fn vendor_dir(&self) -> Result<PathBuf> {
+        Ok(self
+            .effective_dependencies()?
+            .vendor_root(&self.project_root.join("vendor")))
+    }
+
+    /// CMake variables that select the current effective dependency/vendor
+    /// roots: `[("CCGO_DEPS_DIR", deps_dir), ("CCGO_VENDOR_DIR", vendor_dir)]`.
+    ///
+    /// Passed on every configure so `find_ccgo_dependencies()` scans exactly the
+    /// effective set (and not the base roots a variant overlay may have removed).
+    pub fn dependency_cmake_vars(&self) -> Result<Vec<(String, String)>> {
+        Ok(vec![
+            (
+                "CCGO_DEPS_DIR".to_string(),
+                self.deps_dir()?.to_string_lossy().into_owned(),
+            ),
+            (
+                "CCGO_VENDOR_DIR".to_string(),
+                self.vendor_dir()?.to_string_lossy().into_owned(),
+            ),
+        ])
+    }
+
     /// Resolve and get enabled features based on build options
     ///
     /// Returns the full set of enabled features after resolving:
     /// - Default features (unless --no-default-features)
-    /// - Explicitly requested features (--features)
+    /// - Explicitly requested features (--features), merged with the features
+    ///   declared by the selected `--variant` blocks
     /// - All features (if --all-features)
     pub fn resolved_features(&self) -> Result<HashSet<String>> {
         let features_config = &self.config.features;
@@ -515,9 +556,13 @@ impl BuildContext {
             features_config.resolve_feature("default", &mut all)?;
             Ok(all)
         } else {
-            // Resolve requested features with/without defaults
-            features_config
-                .resolve_features(&self.options.features, self.options.use_default_features)
+            // Merge variant-declared features into the requested set, then
+            // resolve with/without defaults.
+            let requested = self.config.feature_requests_with_variants(
+                &self.options.variants,
+                &self.options.features,
+            );
+            features_config.resolve_features(&requested, self.options.use_default_features)
         }
     }
 
@@ -670,13 +715,14 @@ impl BuildContext {
     pub fn options_hash(&self) -> String {
         // Create a canonical string representation of build options
         let mut options_str = format!(
-            "target={:?},arch={:?},link={:?},release={},jobs={:?},features={:?},cache={:?}",
+            "target={:?},arch={:?},link={:?},release={},jobs={:?},features={:?},variants={:?},cache={:?}",
             self.options.target,
             self.options.architectures,
             self.options.link_type,
             self.options.release,
             self.options.jobs,
             self.options.features,
+            self.options.variants,
             self.options.cache
         );
         if self.options.target == BuildTarget::Windows {
@@ -707,13 +753,17 @@ impl BuildContext {
         // helper is resilient to whatever the caller passes.
         let platform = platform.to_lowercase();
 
+        // Resolve the effective dependency set for the current `--variant`
+        // selection, and iterate only those deps (from the effective root).
+        let effective = self.effective_dependencies()?;
+        let deps_root = effective.deps_dir(&self.project_root);
+
         // Warn about CLI per-dep overrides that reference a dep that isn't
-        // declared in [[dependencies]] — likely a user typo. Don't fail; the
-        // override just won't apply, same as cargo's behavior on unknown
-        // --features.
-        let declared: std::collections::HashSet<&str> = self
-            .config
-            .dependencies
+        // declared in the effective dependency set — likely a user typo. Don't
+        // fail; the override just won't apply, same as cargo's behavior on
+        // unknown --features.
+        let declared: std::collections::HashSet<&str> = effective
+            .deps
             .iter()
             .map(|d| d.name.as_str())
             .collect();
@@ -721,7 +771,7 @@ impl BuildContext {
             if !declared.contains(name.as_str()) {
                 eprintln!(
                     "warning: --linkage {name}=<...> referenced an unknown dependency. \
-                     '{name}' is not declared in [[dependencies]]; the override is ignored. \
+                     '{name}' is not declared in the effective dependencies; the override is ignored. \
                      Declared deps: {}",
                     if declared.is_empty() {
                         "(none)".to_string()
@@ -739,8 +789,8 @@ impl BuildContext {
         }
 
         let mut out = Vec::new();
-        for dep in &self.config.dependencies {
-            let dep_root = self.project_root.join(".ccgo/deps").join(&dep.name);
+        for dep in &effective.deps {
+            let dep_root = deps_root.join(&dep.name);
             let artifacts = detect_dep_artifacts(&dep_root, &platform);
             let hint = self.resolved_linkage_hint(dep, &platform, &consumer);
             let resolved = resolve_linkage(consumer.clone(), artifacts, hint, &dep.name)?;
@@ -924,9 +974,13 @@ impl BuildContext {
             global_fingerprint_cache, materialize_source_deps_with_msvc,
         };
 
-        let dep_hints: Vec<(String, Option<crate::config::Linkage>)> = self
-            .config
-            .dependencies
+        // Build only the effective dependency set, from the effective root.
+        let effective = self.effective_dependencies()?;
+        let deps_root = effective.deps_dir(&self.project_root);
+        let fingerprint_scope = effective.slug();
+
+        let dep_hints: Vec<(String, Option<crate::config::Linkage>)> = effective
+            .deps
             .iter()
             .map(|d| (d.name.clone(), self.resolved_materialize_hint(d, platform)))
             .collect();
@@ -962,6 +1016,8 @@ impl BuildContext {
             &dep_hints,
             ccgo_bin.to_str().context("ccgo binary path is not UTF-8")?,
             &global_fingerprint_cache(),
+            &deps_root,
+            &fingerprint_scope,
             msvc.as_ref(),
             Some(self.options.toolchain.to_string().as_str()),
         )
@@ -1482,6 +1538,116 @@ mod tests {
             variant_name(&ctx).contains("-OVERSEA"),
             "expected -OVERSEA in {}",
             variant_name(&ctx)
+        );
+    }
+
+    // --- variant dependency overlays ---
+
+    #[test]
+    fn variant_features_are_merged_into_cmake_defines() {
+        let ctx = variant_ctx(
+            "[features]\noversea = []\n\n[variants.oversea]\nfeatures = [\"oversea\"]\n",
+            &[],
+            &["oversea"],
+        );
+        assert!(ctx.resolved_features().unwrap().contains("oversea"));
+        let defines = ctx.cmake_feature_defines().unwrap();
+        assert!(
+            defines.contains("CCGO_FEATURE_OVERSEA"),
+            "expected CCGO_FEATURE_OVERSEA in defines: {defines}"
+        );
+        // The same project without --variant does not enable the feature.
+        let base = variant_ctx("[features]\noversea = []\n", &[], &[]);
+        assert!(!base.resolved_features().unwrap().contains("oversea"));
+    }
+
+    #[test]
+    fn variant_selection_changes_options_hash() {
+        let base = variant_ctx("", &[], &[]);
+        let oversea = variant_ctx("", &[], &["oversea"]);
+        assert_ne!(
+            base.options_hash(),
+            oversea.options_hash(),
+            "switching --variant must invalidate incremental builds"
+        );
+    }
+
+    #[test]
+    fn deps_dir_points_at_variant_root_and_linkages_read_only_effective_deps() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Base dep ships artifacts in .ccgo/deps.
+        let base_lib = tmp.path().join(".ccgo/deps/base/lib/macos/static");
+        std::fs::create_dir_all(&base_lib).unwrap();
+        std::fs::write(base_lib.join("libbase.a"), b"x").unwrap();
+        // Variant dep ships artifacts in .ccgo/variant-deps/oversea.
+        let variant_lib = tmp
+            .path()
+            .join(".ccgo/variant-deps/oversea/leaf/lib/macos/static");
+        std::fs::create_dir_all(&variant_lib).unwrap();
+        std::fs::write(variant_lib.join("libleaf.a"), b"x").unwrap();
+
+        let mut ctx = variant_ctx(
+            "[[dependencies]]\nname = \"base\"\nversion = \"1.0.0\"\n\n\
+             [variants.oversea]\nremove = [\"base\"]\n\n\
+             [[variants.oversea.dependencies]]\nname = \"leaf\"\nversion = \"1.0.0\"\n",
+            &[],
+            &["oversea"],
+        );
+        ctx.project_root = tmp.path().to_path_buf();
+        assert_eq!(
+            ctx.deps_dir().unwrap(),
+            tmp.path().join(".ccgo/variant-deps/oversea")
+        );
+
+        let links = ctx.resolved_dep_linkages("macos", LinkType::Static).unwrap();
+        let names: Vec<&str> = links.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["leaf"], "only the effective variant dep is linked");
+
+        // A base ctx (no variant) sees the base dep, not the variant one.
+        let mut base_ctx = variant_ctx(
+            "[[dependencies]]\nname = \"base\"\nversion = \"1.0.0\"\n",
+            &[],
+            &[],
+        );
+        base_ctx.project_root = tmp.path().to_path_buf();
+        let links = base_ctx.resolved_dep_linkages("macos", LinkType::Static).unwrap();
+        let names: Vec<&str> = links.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["base"]);
+    }
+
+    #[test]
+    fn dependency_cmake_vars_reflect_effective_roots() {
+        let mut ctx = variant_ctx(
+            "[[dependencies]]\nname = \"base\"\nversion = \"1.0.0\"\n\n\
+             [variants.oversea]\nremove = [\"base\"]\n\n\
+             [[variants.oversea.dependencies]]\nname = \"leaf\"\nversion = \"1.0.0\"\n",
+            &[],
+            &["oversea"],
+        );
+        ctx.project_root = PathBuf::from("/proj");
+        let vars = ctx.dependency_cmake_vars().unwrap();
+        assert_eq!(
+            vars,
+            vec![
+                ("CCGO_DEPS_DIR".to_string(), "/proj/.ccgo/variant-deps/oversea".to_string()),
+                ("CCGO_VENDOR_DIR".to_string(), "/proj/vendor/.variants/oversea".to_string()),
+            ]
+        );
+
+        // Base context passes the default roots.
+        let mut base = variant_ctx(
+            "[[dependencies]]\nname = \"base\"\nversion = \"1.0.0\"\n",
+            &[],
+            &[],
+        );
+        base.project_root = PathBuf::from("/proj");
+        let vars = base.dependency_cmake_vars().unwrap();
+        assert_eq!(
+            vars,
+            vec![
+                ("CCGO_DEPS_DIR".to_string(), "/proj/.ccgo/deps".to_string()),
+                ("CCGO_VENDOR_DIR".to_string(), "/proj/vendor".to_string()),
+            ]
         );
     }
 

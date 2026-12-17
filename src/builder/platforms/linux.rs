@@ -267,7 +267,7 @@ impl LinuxBuilder {
         let build_shared = link_type == "shared";
 
         // Configure and build with CMake
-        let mut cmake = CMakeConfig::for_project(ctx, build_dir.clone())
+        let mut cmake = CMakeConfig::for_project(ctx, build_dir.clone())?
             .build_type(if ctx.options.release {
                 BuildType::RelWithDebInfo
             } else {
@@ -399,6 +399,10 @@ impl LinuxBuilder {
 
         // Add lib name
         cmake_cmd.arg(format!("-DCCGO_LIB_NAME={}", ctx.lib_name()));
+
+        for (name, value) in ctx.dependency_cmake_vars()? {
+            cmake_cmd.arg(format!("-D{}={}", name, value));
+        }
 
         if ctx.options.verbose {
             eprintln!("CMake configure: {:?}", cmake_cmd);

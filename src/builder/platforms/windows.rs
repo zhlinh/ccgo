@@ -361,7 +361,7 @@ impl WindowsBuilder {
 
         let cmake_vars = mingw.cmake_variables_for_arch();
 
-        let mut cmake = CMakeConfig::for_project(ctx, build_dir.clone())
+        let mut cmake = CMakeConfig::for_project(ctx, build_dir.clone())?
             .generator("Unix Makefiles")
             .build_type(if ctx.options.release {
                 BuildType::RelWithDebInfo
@@ -411,7 +411,7 @@ impl WindowsBuilder {
         let install_dir = build_dir.join("install");
         let build_shared = link_type == "shared";
 
-        let mut cmake = CMakeConfig::for_project(ctx, build_dir.clone())
+        let mut cmake = CMakeConfig::for_project(ctx, build_dir.clone())?
             .generator(msvc.cmake_generator())
             .build_type(if ctx.options.release {
                 BuildType::RelWithDebInfo
@@ -653,6 +653,10 @@ impl WindowsBuilder {
         }
 
         cmake_cmd.arg(format!("-DCCGO_LIB_NAME={}", ctx.lib_name()));
+
+        for (name, value) in ctx.dependency_cmake_vars()? {
+            cmake_cmd.arg(format!("-D{}={}", name, value));
+        }
 
         if generator.starts_with("Visual Studio") {
             let config = ctx.config.windows_msvc()?;
