@@ -674,9 +674,11 @@ ImGui 和 Qt 使用自己的 CMake 集成；模板附带独立的 ImGui/GLFW/Ope
 
 ## 发布配置
 
-发布配置当前采用 Python 实现的旧版 `[project]` 格式。当 Rust 实现添加发布支持时，本部分将更新。
-
 ### Maven 发布（Android/KMP）
+
+`[publish.android.maven].dependencies` 是 Android 依赖的唯一来源：Gradle
+CCGO 插件和 `ccgo publish android` 都从这里读取，不需要再在
+`android/gradle/libs.versions.toml` 维护 `commDependencies`。
 
 ```toml
 [publish.android.maven]
@@ -685,8 +687,8 @@ artifact_id = "mylib"  # 可选，默认为包名
 channel_desc = ""       # 例如 "beta"、"release"
 
 dependencies = [
-    { group = "com.example", artifact = "dep1", version = "1.0.0" },
-    { group = "com.example", artifact = "dep2", version = "2.0.0" }
+    "com.example:dep1:1.0.0",
+    "com.example:dep2:2.0.0"
 ]
 ```
 
@@ -715,10 +717,17 @@ use_local_path = false
 
 ### OHOS 发布（OHPM）
 
+`[publish.ohos.ohpm]` 中的包名和依赖由 `ccgo build ohos` / `ccgo publish ohos`
+同步到 `ohos/main_ohos_sdk/oh-package.json5`；`file:` 本地 native 库条目会保留。
+依赖支持 `{ name, version }` 表、坐标字符串 `"@scope/pkg:^1.0.0"` 或表映射。
+
 ```toml
 [publish.ohos.ohpm]
+name_id = "@example/mylib"
 registry = "official"  # official、private 或 local
-dependencies = []
+dependencies = [
+    { name = "@example/stdcomm", version = "^0.0.7" },
+]
 ```
 
 ---

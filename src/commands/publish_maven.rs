@@ -56,6 +56,23 @@ pub(super) fn load_config(cwd: &Path) -> Result<toml::Value> {
     toml::from_str(&text).with_context(|| format!("Invalid {}", path.display()))
 }
 
+/// Load CCGO.toml and merge `[variants.<name>.publish]` overrides for the
+/// selected variants into its publish sections.
+pub(super) fn load_config_with_variants(
+    cwd: &Path,
+    selected_variants: &[String],
+) -> Result<toml::Value> {
+    let mut raw = load_config(cwd)?;
+    if selected_variants.is_empty() {
+        return Ok(raw);
+    }
+    let config = crate::config::CcgoConfig::load_from_path(cwd.join("CCGO.toml"))?;
+    config
+        .effective_publish_config(selected_variants)?
+        .apply_to_toml(&mut raw);
+    Ok(raw)
+}
+
 pub(super) fn project_identity(config: &toml::Value) -> Result<(&str, &str)> {
     let name = string_at(config, &["project", "name"])
         .or_else(|| string_at(config, &["package", "name"]))
@@ -287,5 +304,48 @@ mod tests {
     #[test]
     fn escapes_xml() {
         assert_eq!(xml_escape("a<b&c\"d'e"), "a&lt;b&amp;c&quot;d&apos;e");
+    }
+
+    #[test]
+    fn load_config_with_variants_applies_publish_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("CCGO.toml"),
+            r#"
+[package]
+name = "demo"
+version = "1.0.0"
+
+[publish.android.maven]
+group_id = "com.example"
+artifact_id = "demo"
+channel_desc = ""
+dependencies = ["com.example:base:1.0.0"]
+
+[variants.global.publish.android]
+channel_desc = "global"
+name_id = "demo-global"
+dependencies = ["com.example:global:1.0.0"]
+"#,
+        )
+        .unwrap();
+        let base = load_config(tmp.path()).unwrap();
+        assert_eq!(
+            base["publish"]["android"]["maven"]["artifact_id"].as_str(),
+            Some("demo")
+        );
+        let effective = load_config_with_variants(tmp.path(), &["global".to_string()]).unwrap();
+        assert_eq!(
+            effective["publish"]["android"]["maven"]["artifact_id"].as_str(),
+            Some("demo-global")
+        );
+        assert_eq!(
+            effective["publish"]["android"]["maven"]["channel_desc"].as_str(),
+            Some("global")
+        );
+        assert_eq!(
+            effective["publish"]["android"]["maven"]["dependencies"][0].as_str(),
+            Some("com.example:global:1.0.0")
+        );
     }
 }

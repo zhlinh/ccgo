@@ -885,10 +885,16 @@ impl AndroidBuilder {
         }
 
         // Sync CCGO.toml version -> android/gradle/libs.versions.toml
-        crate::utils::version_sync::sync_gradle_version_catalog(
-            &android_project.join("gradle").join("libs.versions.toml"),
-            ctx.version(),
-        );
+        let catalog = android_project.join("gradle").join("libs.versions.toml");
+        crate::utils::version_sync::sync_gradle_version_catalog(&catalog, ctx.version());
+        let publish_override = ctx.config.effective_publish_config(&ctx.options.variants)?;
+        let _catalog_restore = crate::utils::version_sync::RestoreFile::capture(&catalog);
+        if let Some(channel_desc) = &publish_override.android.channel_desc {
+            crate::utils::version_sync::sync_gradle_publish_channel(&catalog, channel_desc);
+        }
+        if let Some(coordinates) = publish_override.android_dependency_coordinates()? {
+            crate::utils::version_sync::sync_gradle_dependencies(&catalog, &coordinates);
+        }
 
         // Run Gradle assemble
         self.run_gradle_assemble(ctx, &android_project)?;

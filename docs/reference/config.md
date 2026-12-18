@@ -679,9 +679,12 @@ integration; the template includes a standalone ImGui/GLFW/OpenGL desktop app.
 
 ## Publishing Configuration
 
-Publishing configurations are currently in the legacy `[project]` format from Python implementation. This section will be updated when the Rust implementation adds publishing support.
-
 ### Maven Publishing (Android/KMP)
+
+`[publish.android.maven].dependencies` is the single source of truth for
+Android dependencies: both the Gradle CCGO plugin and `ccgo publish android`
+read it, so `android/gradle/libs.versions.toml` no longer needs a duplicated
+`commDependencies` list.
 
 ```toml
 [publish.android.maven]
@@ -690,8 +693,8 @@ artifact_id = "mylib"  # Optional, defaults to package name
 channel_desc = ""       # e.g., "beta", "release"
 
 dependencies = [
-    { group = "com.example", artifact = "dep1", version = "1.0.0" },
-    { group = "com.example", artifact = "dep2", version = "2.0.0" }
+    "com.example:dep1:1.0.0",
+    "com.example:dep2:2.0.0"
 ]
 ```
 
@@ -720,10 +723,18 @@ use_local_path = false
 
 ### OHOS Publishing (OHPM)
 
+`ccgo build ohos` / `ccgo publish ohos` sync the package name and dependencies
+from `[publish.ohos.ohpm]` into `ohos/main_ohos_sdk/oh-package.json5`, keeping
+local `file:` native-library entries. Dependencies accept `{ name, version }`
+tables, `"@scope/pkg:^1.0.0"` strings, or a table map.
+
 ```toml
 [publish.ohos.ohpm]
+name_id = "@example/mylib"
 registry = "official"  # official, private, or local
-dependencies = []
+dependencies = [
+    { name = "@example/stdcomm", version = "^0.0.7" },
+]
 ```
 
 ---

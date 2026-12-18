@@ -232,6 +232,22 @@
 #   ccgo build android --variant oversea
 #   ccgo check --variant oversea
 
+# Publish metadata override for this variant. `ccgo publish --variant oversea`
+# merges these platform-scoped blocks over [publish.*] before invoking any
+# publisher:
+# [variants.oversea.publish.android]
+# channel_desc = "oversea"
+# name_id = "my-lib-oversea"
+# dependencies = ["com.example:vpncomm-oversea:1.0.0"]
+# [variants.oversea.publish.ohos]
+# name_id = "@example/my-lib-oversea"
+# dependencies = ["@example/vpncomm-oversea:^1.0.0"]
+# [variants.oversea.publish.apple]
+# name_id = "MyLibOversea"
+# shared_name_id = "MyLibOverseaShared"
+# [variants.oversea.publish.index]
+# name_id = "my-lib-oversea"
+
 
 # ============================================================
 # Platform configurations

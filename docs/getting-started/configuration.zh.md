@@ -585,6 +585,45 @@ ccgo tree --variant oversea
 
 `ccgo fetch --locked --variant oversea` 只校验所选覆盖层的 lockfile 条目。
 
+### 变体发布覆盖
+
+`ccgo publish` 同样支持 `--variant <name>`（逗号分隔、可重复），会把
+`[variants.<name>.publish]` 合并到发布配置上，多个变体按名称字典序应用：
+
+```toml
+[variants.global.publish.android]
+channel_desc = "global"                 # Android Maven artifactId 后缀
+name_id = "mylib-global"                # Android Maven artifactId
+dependencies = ["com.example:vpncomm-global:1.0.0"]
+
+[variants.global.publish.ohos]
+name_id = "@example/mylib-global"       # OHOS 包名，同步到 oh-package.json5
+dependencies = { "@example/vpncomm-global" = "^1.0.0" }
+
+[variants.global.publish.apple]
+name_id = "MyLibGlobal"                 # Apple 静态 pod 名
+shared_name_id = "MyLibGlobalShared"    # Apple 动态 pod 名
+
+[variants.global.publish.index]
+name_id = "mylib-global"                # CCGO package index 包名
+```
+
+Android 和 OHOS 的外部依赖统一以 `CCGO.toml` 为准：
+
+- Android：Gradle CCGO 插件与 `ccgo publish android` 读取
+  `[publish.android.maven].dependencies`；变体可覆盖。
+- OHOS：`ccgo build ohos` / `ccgo publish ohos` 将
+  `[publish.ohos.ohpm]` 的 `name_id` 和 `dependencies` 同步到
+  `ohos/main_ohos_sdk/oh-package.json5`，并保留 `file:` 本地 native 库条目；
+  变体可覆盖 `name_id` 与依赖列表。
+
+```bash
+ccgo publish android --variant global
+ccgo publish ohos --variant global
+ccgo publish apple --variant global
+ccgo publish package --variant global
+```
+
 ## 测试配置
 
 ### 测试设置

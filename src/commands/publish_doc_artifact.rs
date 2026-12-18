@@ -28,15 +28,17 @@ fn archive_site(site: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn publish(command: &PublishCommand, verbose: bool) -> Result<()> {
+fn validate_command(command: &PublishCommand) -> Result<()> {
     if !matches!(command.artifact_provider, Some(ArtifactProvider::Maven)) {
         bail!("Doc artifact publishing supports --artifact-provider maven only");
     }
     if command.skip_build || command.doc_open || command.doc_force {
         bail!("Doc Maven publishing does not support --skip-build, --doc-open or --doc-force");
     }
-    let cwd = std::env::current_dir()?;
-    let configuration: toml::Value = toml::from_str(&fs::read_to_string(cwd.join("CCGO.toml"))?)?;
+    Ok(())
+}
+
+fn project_identity(configuration: &toml::Value) -> Result<(&str, &str)> {
     let project = configuration
         .get("project")
         .or_else(|| configuration.get("package"))
@@ -49,21 +51,17 @@ pub(super) fn publish(command: &PublishCommand, verbose: bool) -> Result<()> {
         .get("version")
         .and_then(|v| v.as_str())
         .context("Missing project version")?;
-    let (version, tag) = command.resolve_version_and_tag(version)?;
-    let upload = PreparedUpload::prepare(command, &configuration, name, &version, &tag, "doc")?;
-    let config = match &command.path {
-        Some(path) => path.clone(),
-        None => input::mkdocs_config(&cwd)?,
-    };
-    let temporary = tempfile::tempdir()?;
-    let site = temporary.path().join("site");
+    Ok((name, version))
+}
+
+fn build_site(config: &Path, site: &Path, verbose: bool) -> Result<()> {
     let mut build = Command::new("mkdocs");
     build
         .current_dir(config.parent().context("MkDocs config has no parent")?)
         .args(["build", "--clean", "--config-file"])
-        .arg(&config)
+        .arg(config)
         .arg("--site-dir")
-        .arg(&site);
+        .arg(site);
     if verbose {
         build.arg("--verbose");
     }
@@ -74,10 +72,12 @@ pub(super) fn publish(command: &PublishCommand, verbose: bool) -> Result<()> {
     {
         bail!("Documentation build failed");
     }
-    let archive = temporary.path().join("docs.zip");
-    archive_site(&site, &archive)?;
-    if command.push {
-        upload.upload(&archive)?;
+    Ok(())
+}
+
+fn report_publish(upload: &PreparedUpload, archive: &Path, push: bool) -> Result<()> {
+    if push {
+        upload.upload(archive)?;
         println!("Documentation archive published: {}", upload.url);
     } else {
         println!(
@@ -86,6 +86,25 @@ pub(super) fn publish(command: &PublishCommand, verbose: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub(super) fn publish(command: &PublishCommand, verbose: bool) -> Result<()> {
+    validate_command(command)?;
+    let cwd = std::env::current_dir()?;
+    let configuration = super::maven::load_config_with_variants(&cwd, &command.variant)?;
+    let (name, version) = project_identity(&configuration)?;
+    let (version, tag) = command.resolve_version_and_tag(version)?;
+    let upload = PreparedUpload::prepare(command, &configuration, name, &version, &tag, "doc")?;
+    let config = match &command.path {
+        Some(path) => path.clone(),
+        None => input::mkdocs_config(&cwd)?,
+    };
+    let temporary = tempfile::tempdir()?;
+    let site = temporary.path().join("site");
+    build_site(&config, &site, verbose)?;
+    let archive = temporary.path().join("docs.zip");
+    archive_site(&site, &archive)?;
+    report_publish(&upload, &archive, command.push)
 }
 
 #[cfg(test)]

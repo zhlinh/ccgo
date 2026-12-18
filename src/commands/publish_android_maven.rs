@@ -36,7 +36,7 @@ pub(super) fn coordinates(command: &PublishCommand, config: &toml::Value) -> Res
 
 pub(super) fn publish(command: &PublishCommand, aar: &Path, verbose: bool) -> Result<()> {
     let cwd = std::env::current_dir().context("Failed to get current directory")?;
-    let config = maven::load_config(&cwd)?;
+    let config = maven::load_config_with_variants(&cwd, &command.variant)?;
     let coordinates = coordinates(command, &config)?;
     let destination = maven::destination(command, &config)?;
     let client = destination.client()?;
@@ -147,23 +147,46 @@ fn dependencies(config: &toml::Value) -> Result<Vec<PomDependency>> {
     entries
         .iter()
         .map(|entry| {
-            let coordinate = entry
-                .as_str()
-                .with_context(|| "Maven dependencies must be 'group:artifact:version' strings")?;
-            let parts: Vec<_> = coordinate.split(':').collect();
-            if parts.len() < 3 || parts[..3].iter().any(|part| part.is_empty()) {
-                bail!("Invalid Maven dependency coordinate: {coordinate}");
-            }
-            for part in &parts[..3] {
+            let (group, artifact_id, version) = match entry {
+                toml::Value::String(coordinate) => {
+                    let parts: Vec<_> = coordinate.split(':').collect();
+                    if parts.len() < 3 || parts[..3].iter().any(|part| part.is_empty()) {
+                        bail!("Invalid Maven dependency coordinate: {coordinate}");
+                    }
+                    (
+                        parts[0].to_owned(),
+                        parts[1].to_owned(),
+                        parts[2].to_owned(),
+                    )
+                }
+                toml::Value::Table(table) => {
+                    let field = |name: &str| -> Result<String> {
+                        let value = table
+                            .get(name)
+                            .and_then(toml::Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .with_context(|| {
+                                format!("Maven dependency entry requires non-empty '{name}'")
+                            })?;
+                        artifact::coordinate(value).with_context(|| {
+                            format!("Invalid Maven dependency coordinate in entry: {value}")
+                        })?;
+                        Ok(value.to_string())
+                    };
+                    (field("group")?, field("artifact")?, field("version")?)
+                }
+                _ => bail!(
+                    "Maven dependencies must be 'group:artifact:version' strings \
+                     or {{ group, artifact, version }} tables"
+                ),
+            };
+            for part in [&group, &artifact_id, &version] {
                 artifact::coordinate(part).with_context(|| {
-                    format!("Invalid Maven dependency coordinate: {coordinate}")
+                    format!("Invalid Maven dependency coordinate: {group}:{artifact_id}:{version}")
                 })?;
             }
-            Ok((
-                parts[0].to_owned(),
-                parts[1].to_owned(),
-                parts[2].to_owned(),
-            ))
+            Ok((group, artifact_id, version))
         })
         .collect()
 }

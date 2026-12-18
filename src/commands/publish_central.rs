@@ -78,7 +78,7 @@ pub(super) fn ensure_ready(config: &toml::Value, cwd: &Path) -> Result<()> {
 
 pub(super) fn publish_android(command: &PublishCommand, aar: &Path, verbose: bool) -> Result<()> {
     let cwd = std::env::current_dir().context("Failed to get current directory")?;
-    let config = maven::load_config(&cwd)?;
+    let config = maven::load_config_with_variants(&cwd, &command.variant)?;
     ensure_ready(&config, &cwd)?;
     let coordinates = android_maven::coordinates(command, &config)?;
     let metadata = Metadata::from_config(&config, &cwd)?;
@@ -107,12 +107,12 @@ pub(super) fn publish_android(command: &PublishCommand, aar: &Path, verbose: boo
 }
 
 pub(super) fn publish_kmp(
-    _command: &PublishCommand,
+    command: &PublishCommand,
     sdk: &PreparedSdk,
     verbose: bool,
 ) -> Result<()> {
     let cwd = std::env::current_dir().context("Failed to get current directory")?;
-    let config = maven::load_config(&cwd)?;
+    let config = maven::load_config_with_variants(&cwd, &command.variant)?;
     ensure_ready(&config, &cwd)?;
     let coordinates = kmp_maven::coordinates(&config, sdk)?;
     let metadata = Metadata::from_config(&config, &cwd)?;

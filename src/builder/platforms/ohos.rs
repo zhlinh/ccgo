@@ -705,10 +705,16 @@ impl OhosBuilder {
         }
 
         // Sync CCGO.toml version -> ohos/main_ohos_sdk/oh-package.json5
-        crate::utils::version_sync::sync_oh_package_version(
-            &ohos_project.join("main_ohos_sdk").join("oh-package.json5"),
-            ctx.version(),
-        );
+        let manifest = ohos_project.join("main_ohos_sdk").join("oh-package.json5");
+        crate::utils::version_sync::sync_oh_package_version(&manifest, ctx.version());
+        let publish_override = ctx.config.effective_publish_config(&ctx.options.variants)?;
+        let _manifest_restore = crate::utils::version_sync::RestoreFile::capture(&manifest);
+        if let Some(ohpm_package) = &publish_override.ohos.name_id {
+            crate::utils::version_sync::sync_oh_package_name(&manifest, ohpm_package);
+        }
+        if let Some(entries) = publish_override.ohos_dependency_entries()? {
+            crate::utils::version_sync::sync_oh_package_dependencies(&manifest, &entries);
+        }
 
         let hvigorw_cmd = Self::find_hvigorw_cmd(ctx, &ohos_project)?;
 

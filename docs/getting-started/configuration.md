@@ -591,6 +591,46 @@ ccgo tree --variant oversea
 `ccgo fetch --locked --variant oversea` validates only the selected overlay's
 lockfile entries.
 
+### Variant Publish Overrides
+
+`ccgo publish` also accepts `--variant <name>` (comma-separated, repeatable).
+Selected `[variants.<name>.publish]` blocks are merged over the publish
+configuration in sorted name order:
+
+```toml
+[variants.global.publish.android]
+channel_desc = "global"                 # Android Maven artifactId suffix
+name_id = "mylib-global"                # Android Maven artifactId
+dependencies = ["com.example:vpncomm-global:1.0.0"]
+
+[variants.global.publish.ohos]
+name_id = "@example/mylib-global"       # OHOS name synced to oh-package.json5
+dependencies = { "@example/vpncomm-global" = "^1.0.0" }
+
+[variants.global.publish.apple]
+name_id = "MyLibGlobal"                 # Apple static pod name
+shared_name_id = "MyLibGlobalShared"    # Apple shared pod name
+
+[variants.global.publish.index]
+name_id = "mylib-global"                # CCGO package index name
+```
+
+External Android/OHOS dependencies are managed from `CCGO.toml`:
+
+- Android: the Gradle CCGO plugin and `ccgo publish android` read
+  `[publish.android.maven].dependencies`; variants can override it.
+- OHOS: `ccgo build ohos` / `ccgo publish ohos` sync `package` and
+  `dependencies` from `[publish.ohos.ohpm]` into
+  `ohos/main_ohos_sdk/oh-package.json5`, preserving local `file:` native-library
+  entries; variants can override `name_id` and dependencies.
+
+```bash
+ccgo publish android --variant global
+ccgo publish ohos --variant global
+ccgo publish apple --variant global
+ccgo publish package --variant global
+```
+
 ## Test Configuration
 
 ### Test Settings

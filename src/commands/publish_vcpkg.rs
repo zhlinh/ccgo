@@ -13,8 +13,8 @@ use walkdir::WalkDir;
 
 pub(super) fn publish(command: &PublishCommand, _verbose: bool) -> Result<()> {
     let project = std::env::current_dir()?;
-    let configuration: toml::Value =
-        toml::from_str(&fs::read_to_string(project.join("CCGO.toml"))?)?;
+    let configuration =
+        super::maven::load_config_with_variants(&project, &command.variant)?;
     let package = configuration
         .get("project")
         .or_else(|| configuration.get("package"))

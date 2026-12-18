@@ -1153,8 +1153,7 @@ pub(super) fn publish(command: &PublishCommand, verbose: bool) -> Result<()> {
     let pods = matches!(command.manager, AppleManager::Cocoapods | AppleManager::All);
     let spm = matches!(command.manager, AppleManager::Spm | AppleManager::All);
     validate_apple_registry(command)?;
-    let configuration: toml::Value =
-        toml::from_str(&fs::read_to_string(project.join("CCGO.toml"))?)?;
+    let configuration = super::maven::load_config_with_variants(&project, &command.variant)?;
     let suffix_policy = SharedSuffixPolicy::from_config(&configuration);
     let pod_names = ApplePodNames::from_cli_and_config(command, &configuration);
     let release = apple_release(command, &configuration)?;

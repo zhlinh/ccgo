@@ -911,7 +911,15 @@ impl PackageCommand {
 
         let config_file = find_ccgo_toml(&project_dir)?;
 
-        let project_name = get_project_name(&config_file)?;
+        let mut project_name = get_project_name(&config_file)?;
+        let config = crate::config::CcgoConfig::load_from_path(&config_file)
+            .context("Failed to load CCGO.toml")?;
+        if let Some(index_package) = config
+            .effective_publish_config(&self.variant)?
+            .index.name_id
+        {
+            project_name = index_package;
+        }
         let version = get_version(&config_file, self.version.as_deref(), self.release);
 
         let build_mode = if self.release { "release" } else { "debug" };

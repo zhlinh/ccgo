@@ -20,8 +20,8 @@ pub(super) fn publish(command: &PublishCommand, verbose: bool) -> Result<()> {
     }
 
     let project = std::env::current_dir()?;
-    let configuration: toml::Value =
-        toml::from_str(&fs::read_to_string(project.join("CCGO.toml"))?)?;
+    let configuration =
+        super::maven::load_config_with_variants(&project, &command.variant)?;
     let package = configuration
         .get("project")
         .or_else(|| configuration.get("package"))
@@ -100,7 +100,8 @@ fn windows_input(
     }
 
     println!("Building the release Windows SDK with ccgo...");
-    let build = crate::commands::build::BuildCommand::for_windows_publish()?;
+    let mut build = crate::commands::build::BuildCommand::for_windows_publish()?;
+    build.variant = command.variant.clone();
     let results = build.build_artifacts(verbose)?;
     let sdk = results
         .first()

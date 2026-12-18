@@ -33,7 +33,7 @@ pub(super) struct Coordinates {
 
 pub(super) fn publish(command: &PublishCommand, sdk: &PreparedSdk, verbose: bool) -> Result<()> {
     let cwd = std::env::current_dir().context("Failed to get current directory")?;
-    let config = maven::load_config(&cwd)?;
+    let config = maven::load_config_with_variants(&cwd, &command.variant)?;
     let coordinates = coordinates(&config, sdk)?;
     let destination = maven::destination(command, &config)?;
     let client = destination.client()?;

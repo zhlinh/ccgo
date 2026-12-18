@@ -92,6 +92,12 @@ pub struct CcgoConfig {
     #[serde(default)]
     pub registries: RegistriesConfig,
 
+    /// Raw `[publish.*]` configuration. Kept as a TOML value because publish
+    /// targets have target-specific schemas; consumers merge selected
+    /// `[variants.<name>.publish]` overrides over this table.
+    #[serde(default)]
+    pub publish: Option<toml::Value>,
+
     /// Features configuration
     #[serde(default)]
     pub features: FeaturesConfig,

@@ -294,6 +294,14 @@ pub struct PublishCommand {
     #[arg(long, value_name = "NAME")]
     pub shared_pod_name: Option<String>,
 
+    /// Variant-scoped publish overrides (comma-separated)
+    ///
+    /// Selects `[variants.<name>.publish]` blocks from CCGO.toml and merges
+    /// their publish metadata (artifact ids, pod names, OHPM/index package
+    /// names, platform dependency overrides) over the base config.
+    #[arg(long, value_delimiter = ',')]
+    pub variant: Vec<String>,
+
     /// Allow warnings (for CocoaPods)
     #[arg(long, default_value_t = true)]
     pub allow_warnings: bool,
@@ -764,12 +772,13 @@ impl PublishCommand {
 
         if matches!(self.registry, RegistryType::Official) {
             let cwd = std::env::current_dir().context("Failed to get current directory")?;
-            let config = maven::load_config(&cwd)?;
+            let config = maven::load_config_with_variants(&cwd, &self.variant)?;
             central::ensure_ready(&config, &cwd)?;
         }
 
         println!("Building the release AAR with ccgo...");
-        let build = crate::commands::build::BuildCommand::for_android_publish(self.stl.clone())?;
+        let mut build = crate::commands::build::BuildCommand::for_android_publish(self.stl.clone())?;
+        build.variant = self.variant.clone();
         let results = build.build_artifacts(verbose)?;
         let aar = results
             .iter()
@@ -791,29 +800,147 @@ impl PublishCommand {
         println!("=== Publishing OHOS to OHPM ===\n");
 
         let cwd = std::env::current_dir().context("Failed to get current directory")?;
-        let ohos_dir = self
-            .path
-            .as_ref()
-            .filter(|path| path.is_dir())
-            .cloned()
-            .unwrap_or_else(|| cwd.join("ohos"));
+        let (ohos_dir, artifact) = self.resolve_ohos_artifact(&cwd)?;
+        let publish_override = self.load_ohos_publish_override(&cwd, &ohos_dir)?;
+        let ohos_dependencies = publish_override.ohos_dependency_entries()?;
+        let (patched_har_dir, artifact_arg) = self.patched_ohos_artifact(
+            &artifact,
+            &publish_override,
+            ohos_dependencies.as_deref(),
+        )?;
+        let manifest_guards = self.sync_ohos_source_manifests(
+            &cwd,
+            &ohos_dir,
+            &publish_override,
+            ohos_dependencies.as_deref(),
+        );
 
-        if self.path.is_none() && (!ohos_dir.exists() || !ohos_dir.is_dir()) {
-            bail!("Error: ohos directory not found at {}", ohos_dir.display());
-        }
-
-        let artifact = match self.path.as_ref().filter(|path| path.is_file()) {
-            Some(path) => path.clone(),
-            None => input::unique_file(&ohos_dir, "har", true).context(
-                "OHPM publish/prepublish requires a built HAR; use --path to select one",
-            )?,
-        };
         let mut cmd = Command::new("ohpm");
         cmd.current_dir(if self.path.as_ref().is_some_and(|path| path.is_file()) {
             &cwd
         } else {
             &ohos_dir
         });
+        self.configure_ohpm_command(&mut cmd)?;
+        cmd.arg(&artifact_arg);
+        if verbose {
+            println!("Running: {:?}", cmd);
+        }
+
+        let status = cmd.status().context("Failed to execute ohpm")?;
+
+        drop(manifest_guards);
+        drop(patched_har_dir);
+        if !status.success() {
+            bail!(
+                "Publish failed with exit code: {}",
+                status.code().unwrap_or(-1)
+            );
+        }
+
+        println!("\n✅ Publish completed successfully!");
+        Ok(())
+    }
+
+    fn resolve_ohos_artifact(&self, cwd: &Path) -> Result<(PathBuf, PathBuf)> {
+        let ohos_dir = self
+            .path
+            .as_ref()
+            .filter(|path| path.is_dir())
+            .cloned()
+            .unwrap_or_else(|| cwd.join("ohos"));
+        if self.path.is_none() && !ohos_dir.is_dir() {
+            bail!("Error: ohos directory not found at {}", ohos_dir.display());
+        }
+        let artifact = match self.path.as_ref().filter(|path| path.is_file()) {
+            Some(path) => path.clone(),
+            None => input::unique_file(&ohos_dir, "har", true).context(
+                "OHPM publish/prepublish requires a built HAR; use --path to select one",
+            )?,
+        };
+        Ok((ohos_dir, artifact))
+    }
+
+    fn load_ohos_publish_override(
+        &self,
+        cwd: &Path,
+        ohos_dir: &Path,
+    ) -> Result<crate::config::VariantPublishConfig> {
+        let config_root = find_project_root(cwd)
+            .or_else(|| self.path.as_deref().and_then(find_project_root))
+            .or_else(|| find_project_root(ohos_dir));
+        match config_root {
+            Some(root) if root.join("CCGO.toml").is_file() => {
+                let config = CcgoConfig::load_from_path(root.join("CCGO.toml"))
+                    .context("Failed to load CCGO.toml")?;
+                config.effective_publish_config(&self.variant)
+            }
+            _ if self.variant.is_empty() => Ok(Default::default()),
+            _ => bail!(
+                "Cannot find CCGO.toml for --variant {}",
+                self.variant.join(",")
+            ),
+        }
+    }
+
+    fn patched_ohos_artifact(
+        &self,
+        artifact: &Path,
+        publish_override: &crate::config::VariantPublishConfig,
+        dependencies: Option<&[(String, String)]>,
+    ) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
+        if publish_override.ohos.name_id.is_none() && dependencies.is_none() {
+            return Ok((None, artifact.to_path_buf()));
+        }
+        let dir = tempfile::tempdir()?;
+        let patched = dir.path().join(
+            artifact
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("package.har")),
+        );
+        rewrite_har_metadata(
+            artifact,
+            publish_override.ohos.name_id.as_deref(),
+            dependencies,
+            &patched,
+        )?;
+        Ok((Some(dir), patched))
+    }
+
+    fn sync_ohos_source_manifests(
+        &self,
+        cwd: &Path,
+        ohos_dir: &Path,
+        publish_override: &crate::config::VariantPublishConfig,
+        dependencies: Option<&[(String, String)]>,
+    ) -> Vec<crate::utils::version_sync::RestoreFile> {
+        if publish_override.ohos.name_id.is_none() && dependencies.is_none() {
+            return Vec::new();
+        }
+        let candidates = [
+            ohos_dir.join("main_ohos_sdk").join("oh-package.json5"),
+            cwd.join("ohos")
+                .join("main_ohos_sdk")
+                .join("oh-package.json5"),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        let mut guards = Vec::new();
+        for manifest in candidates {
+            if !manifest.is_file() || !seen.insert(manifest.clone()) {
+                continue;
+            }
+            guards.push(crate::utils::version_sync::RestoreFile::capture(&manifest));
+            if let Some(name_id) = &publish_override.ohos.name_id {
+                crate::utils::version_sync::sync_oh_package_name(&manifest, name_id);
+            }
+            if let Some(entries) = dependencies {
+                crate::utils::version_sync::sync_oh_package_dependencies(&manifest, entries);
+            }
+        }
+        guards
+    }
+
+    fn configure_ohpm_command(&self, cmd: &mut Command) -> Result<()> {
         match self.registry {
             RegistryType::Local => {
                 println!("Validating HAR locally with ohpm prepublish...");
@@ -834,21 +961,6 @@ impl PublishCommand {
                 cmd.args(["publish", "--publish_registry", url]);
             }
         }
-        cmd.arg(&artifact);
-        if verbose {
-            println!("Running: {:?}", cmd);
-        }
-
-        let status = cmd.status().context("Failed to execute ohpm")?;
-
-        if !status.success() {
-            bail!(
-                "Publish failed with exit code: {}",
-                status.code().unwrap_or(-1)
-            );
-        }
-
-        println!("\n✅ Publish completed successfully!");
         Ok(())
     }
 
@@ -888,12 +1000,13 @@ impl PublishCommand {
         }
         if matches!(self.registry, RegistryType::Official) {
             let cwd = std::env::current_dir().context("Failed to get current directory")?;
-            let config = maven::load_config(&cwd)?;
+            let config = maven::load_config_with_variants(&cwd, &self.variant)?;
             central::ensure_ready(&config, &cwd)?;
         }
 
         println!("Building the release KMP SDK with ccgo...");
-        let build = crate::commands::build::BuildCommand::for_kmp_publish()?;
+        let mut build = crate::commands::build::BuildCommand::for_kmp_publish()?;
+        build.variant = self.variant.clone();
         let results = build.build_artifacts(verbose)?;
         let sdk_zip = results
             .first()
@@ -1287,8 +1400,14 @@ impl PublishCommand {
         // Find and load CCGO.toml
         let project_dir = Self::find_project_dir(&cwd)?;
         let config_path = project_dir.join("CCGO.toml");
-        let config =
+        let mut config =
             CcgoConfig::load_from_path(&config_path).context("Failed to load CCGO.toml")?;
+        let publish_override = config.effective_publish_config(&self.variant)?;
+        if let Some(index_package) = &publish_override.index.name_id {
+            if let Some(package) = config.package.as_mut() {
+                package.name = index_package.clone();
+            }
+        }
 
         let destination = index_destination::resolve(self, &config)?;
         let package = config
@@ -1554,7 +1673,7 @@ impl PublishCommand {
     fn prepare_index_artifact(
         &self,
         project_dir: &Path,
-        config_path: &Path,
+        _config_path: &Path,
         package_name: &str,
         version: &str,
         tag: &str,
@@ -1568,7 +1687,7 @@ impl PublishCommand {
                 ))
             });
             let snapshot = artifact::ArchiveSnapshot::new(&archive)?;
-            let raw_config: toml::Value = toml::from_str(&fs::read_to_string(config_path)?)?;
+            let raw_config = maven::load_config_with_variants(project_dir, &self.variant)?;
             let upload = artifact::PreparedUpload::prepare(
                 self,
                 &raw_config,
@@ -1962,6 +2081,61 @@ impl PublishCommand {
     }
 }
 
+/// Rewrite `oh-package.json5` metadata inside a HAR archive into `destination`.
+fn rewrite_har_metadata(
+    source: &Path,
+    package: Option<&str>,
+    dependencies: Option<&[(String, String)]>,
+    destination: &Path,
+) -> Result<()> {
+    let file = fs::File::open(source)
+        .with_context(|| format!("Failed to open HAR archive {}", source.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("Invalid HAR archive: {}", source.display()))?;
+    let out = fs::File::create(destination)
+        .with_context(|| format!("Failed to create {}", destination.display()))?;
+    let mut zip = zip::ZipWriter::new(out);
+    let mut patched = false;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let name = entry.name().to_string();
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(entry.compression());
+        let mut buffer = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut buffer)?;
+        if Path::new(&name)
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some("oh-package.json5")
+        {
+            let text = String::from_utf8(buffer)
+                .with_context(|| format!("Invalid UTF-8 in {}", name))?;
+            let mut text = text;
+            if let Some(package) = package {
+                text = crate::utils::version_sync::rewrite_oh_package_name(&text, package);
+            }
+            if let Some(dependencies) = dependencies {
+                text = crate::utils::version_sync::rewrite_oh_package_dependencies(
+                    &text,
+                    dependencies,
+                );
+            }
+            buffer = text.into_bytes();
+            patched = true;
+        }
+        zip.start_file(&name, options)?;
+        std::io::Write::write_all(&mut zip, &buffer)?;
+    }
+    zip.finish()?;
+    if !patched {
+        bail!(
+            "HAR archive {} does not contain oh-package.json5",
+            source.display()
+        );
+    }
+    Ok(())
+}
+
 /// The nearest ancestor of `input` (or `input` itself) that has a CCGO.toml.
 fn find_project_root(input: &Path) -> Option<PathBuf> {
     let start = if input.is_file() {
@@ -1995,6 +2169,52 @@ impl Drop for CurrentDirGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrite_har_metadata_updates_package_and_preserves_local_dependency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("demo.har");
+        {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+            zip.start_file(
+                "oh-package.json5",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(
+                br#"{
+  "name": "@example/demo",
+  "dependencies": {
+    "libdemo.so": "file:./src/main/cpp/types/libdemo",
+    "@example/base": "^1.0.0"
+  }
+}"#,
+            )
+            .unwrap();
+            zip.start_file("Index.js", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"export {}").unwrap();
+            zip.finish().unwrap();
+        }
+        let destination = tmp.path().join("patched.har");
+        rewrite_har_metadata(
+            &source,
+            Some("@example/demo-beta"),
+            Some(&[("@example/extra".to_string(), "^2.0.0".to_string())]),
+            &destination,
+        )
+        .unwrap();
+        let mut zip = zip::ZipArchive::new(fs::File::open(&destination).unwrap()).unwrap();
+        let mut metadata = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("oh-package.json5").unwrap(), &mut metadata)
+            .unwrap();
+        assert!(metadata.contains("\"@example/demo-beta\""));
+        assert!(metadata.contains("\"libdemo.so\": \"file:./src/main/cpp/types/libdemo\""));
+        assert!(metadata.contains("\"@example/extra\": \"^2.0.0\""));
+        assert!(!metadata.contains("\"@example/base\""));
+        assert!(zip.by_name("Index.js").is_ok());
+    }
 
     #[test]
     fn finds_the_nearest_project_root_for_directories() {
@@ -2048,6 +2268,17 @@ mod tests {
             crate::cli::Commands::Publish(command) => *command,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn publish_accepts_variant_flag_for_all_targets() {
+        let command = parse_publish(&["android", "--variant", "global"]);
+        assert_eq!(command.variant, vec!["global".to_string()]);
+        let command = parse_publish(&["package", "--variant", "alpha,global"]);
+        assert_eq!(
+            command.variant,
+            vec!["alpha".to_string(), "global".to_string()]
+        );
     }
 
     #[test]
@@ -2208,6 +2439,7 @@ mod tests {
             linkage: AppleLinkage::Static,
             pod_name: None,
             shared_pod_name: None,
+            variant: Vec::new(),
             allow_warnings: true,
             conan: Default::default(),
             profile: "default".into(),
@@ -2258,6 +2490,7 @@ mod tests {
             linkage: AppleLinkage::Static,
             pod_name: None,
             shared_pod_name: None,
+            variant: Vec::new(),
             allow_warnings: true,
             conan: Default::default(),
             profile: "default".into(),
