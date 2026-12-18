@@ -146,23 +146,51 @@ fn dependencies(config: &toml::Value) -> Result<Vec<Dependency>> {
     entries
         .iter()
         .map(|entry| {
-            let field = |name: &str| -> Result<String> {
-                let value = entry
-                    .get(name)
-                    .and_then(|value| value.as_str())
-                    .filter(|value| !value.trim().is_empty())
-                    .with_context(|| {
-                        format!("[publish.kmp.maven].dependencies entry requires {name}")
-                    })?;
-                artifact::coordinate(value).with_context(|| {
-                    format!("Invalid Maven coordinate in dependencies entry: {value}")
-                })?;
-                Ok(value.to_owned())
+            let (group, artifact, version) = match entry {
+                toml::Value::String(coordinate) => {
+                    let parts: Vec<_> = coordinate.split(':').collect();
+                    if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
+                        bail!("Invalid KMP Maven dependency coordinate: {coordinate}");
+                    }
+                    (
+                        parts[0].to_owned(),
+                        parts[1].to_owned(),
+                        parts[2].to_owned(),
+                    )
+                }
+                toml::Value::Table(table) => {
+                    let field = |name: &str| -> Result<String> {
+                        let value = table
+                            .get(name)
+                            .and_then(|value| value.as_str())
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .with_context(|| {
+                                format!(
+                                    "[publish.kmp.maven].dependencies entry requires {name}"
+                                )
+                            })?;
+                        artifact::coordinate(value).with_context(|| {
+                            format!("Invalid Maven coordinate in dependencies entry: {value}")
+                        })?;
+                        Ok(value.to_owned())
+                    };
+                    (field("group")?, field("artifact")?, field("version")?)
+                }
+                _ => bail!(
+                    "KMP Maven dependencies must be coordinate strings or \
+                     {{ group, artifact, version }} tables"
+                ),
             };
+            for part in [&group, &artifact, &version] {
+                artifact::coordinate(part).with_context(|| {
+                    format!("Invalid Maven dependency coordinate: {group}:{artifact}:{version}")
+                })?;
+            }
             Ok(Dependency {
-                group: field("group")?,
-                artifact: field("artifact")?,
-                version: field("version")?,
+                group,
+                artifact,
+                version,
             })
         })
         .collect()
@@ -295,6 +323,41 @@ mod tests {
         let config: toml::Value =
             toml::from_str("[project]\nname='demo'\nversion='0.0.5'\ngroup_id='../bad'\n").unwrap();
         assert!(coordinates(&config, &sdk).is_err());
+    }
+
+    #[test]
+    fn variant_publish_overrides_kmp_coordinates_and_dependencies() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("CCGO.toml"),
+            r#"
+[project]
+name = "demo"
+version = "0.0.5"
+group_id = "com.example"
+
+[publish.kmp.maven]
+group_id = "com.example.kmp"
+artifact_id = "demo-kmp"
+dependencies = [{ group = "org.example", artifact = "base", version = "1.0.0" }]
+
+[variants.global.publish.kmp]
+group_id = "com.example.global"
+name_id = "demo-kmp-global"
+dependencies = ["com.example:override-a:2.0.0", { group = "com.example", artifact = "override-b", version = "3.0.0" }]
+"#,
+        )
+        .unwrap();
+        let config =
+            maven::load_config_with_variants(tmp.path(), &["global".to_string()]).unwrap();
+        let resolved = coordinates(&config, &sdk()).unwrap();
+        assert_eq!(resolved.group, "com.example.global");
+        assert_eq!(resolved.artifact_base, "demo-kmp-global");
+        assert_eq!(resolved.dependencies.len(), 2);
+        assert_eq!(resolved.dependencies[0].artifact, "override-a");
+        assert_eq!(resolved.dependencies[0].version, "2.0.0");
+        assert_eq!(resolved.dependencies[1].artifact, "override-b");
+        assert_eq!(resolved.dependencies[1].version, "3.0.0");
     }
 
     #[test]

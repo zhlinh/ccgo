@@ -606,6 +606,14 @@ shared_name_id = "MyLibGlobalShared"    # Apple 动态 pod 名
 
 [variants.global.publish.index]
 name_id = "mylib-global"                # CCGO package index 包名
+
+[variants.global.publish.kmp]
+group_id = "com.example"
+name_id = "mylib-kmp-global"            # KMP Maven artifactId 基础名
+dependencies = [
+    "com.example:vpncomm-global:1.0.0",
+    { group = "com.example", artifact = "other", version = "2.0.0" },
+]
 ```
 
 Android 和 OHOS 的外部依赖统一以 `CCGO.toml` 为准：

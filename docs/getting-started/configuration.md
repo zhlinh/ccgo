@@ -613,6 +613,14 @@ shared_name_id = "MyLibGlobalShared"    # Apple shared pod name
 
 [variants.global.publish.index]
 name_id = "mylib-global"                # CCGO package index name
+
+[variants.global.publish.kmp]
+group_id = "com.example"
+name_id = "mylib-kmp-global"            # KMP Maven artifactId base
+dependencies = [
+    "com.example:vpncomm-global:1.0.0",
+    { group = "com.example", artifact = "other", version = "2.0.0" },
+]
 ```
 
 External Android/OHOS dependencies are managed from `CCGO.toml`:

@@ -247,6 +247,13 @@
 # shared_name_id = "MyLibOverseaShared"
 # [variants.oversea.publish.index]
 # name_id = "my-lib-oversea"
+# [variants.oversea.publish.kmp]
+# group_id = "com.example"
+# name_id = "my-lib-kmp-oversea"
+# dependencies = [
+#   "com.example:dep-a:1.0.0",
+#   { group = "com.example", artifact = "dep-b", version = "2.0.0" },
+# ]
 
 
 # ============================================================

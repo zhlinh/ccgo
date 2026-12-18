@@ -62,6 +62,10 @@ pub struct VariantPublishConfig {
     /// CCGO package index overrides (`[variants.X.publish.index]`).
     #[serde(default)]
     pub index: VariantPublishIndexConfig,
+
+    /// KMP Maven publish overrides (`[variants.X.publish.kmp]`).
+    #[serde(default)]
+    pub kmp: VariantPublishKmpConfig,
 }
 
 /// Android Maven publish metadata override.
@@ -112,6 +116,22 @@ pub struct VariantPublishIndexConfig {
     pub name_id: Option<String>,
 }
 
+/// KMP Maven publish metadata override.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct VariantPublishKmpConfig {
+    /// Maven group id override (`[publish.kmp.maven].group_id`).
+    #[serde(default)]
+    pub group_id: Option<String>,
+
+    /// Maven artifact id base override (`[publish.kmp.maven].artifact_id`).
+    #[serde(default, alias = "artifact_id")]
+    pub name_id: Option<String>,
+
+    /// KMP dependencies (coordinate strings or `{ group, artifact, version }` tables).
+    #[serde(default)]
+    pub dependencies: Option<toml::Value>,
+}
+
 impl VariantPublishConfig {
     /// Read base `[publish.*]` metadata from CCGO.toml into the same shape
     /// used by variant overrides.
@@ -151,6 +171,12 @@ impl VariantPublishConfig {
         config.index.name_id = string_at(&["index", "name_id"])
             .or_else(|| string_at(&["index", "package"]))
             .or_else(|| string_at(&["package", "index_package"]));
+        config.kmp.group_id = string_at(&["kmp", "maven", "group_id"])
+            .or_else(|| string_at(&["kmp", "group_id"]));
+        config.kmp.name_id = string_at(&["kmp", "maven", "artifact_id"])
+            .or_else(|| string_at(&["kmp", "artifact_id"]));
+        config.kmp.dependencies = value_at(&["kmp", "maven", "dependencies"])
+            .or_else(|| value_at(&["kmp", "dependencies"]));
         config
     }
 
@@ -168,6 +194,14 @@ impl VariantPublishConfig {
             return Ok(None);
         };
         parse_ohos_dependency_entries(value).map(Some)
+    }
+
+    /// Normalize the KMP dependency override into Maven coordinates.
+    pub fn kmp_dependency_coordinates(&self) -> Result<Option<Vec<String>>> {
+        let Some(value) = self.kmp.dependencies.as_ref() else {
+            return Ok(None);
+        };
+        parse_android_dependency_coordinates(value).map(Some)
     }
 
     fn merge_from(&mut self, other: &Self) {
@@ -194,6 +228,15 @@ impl VariantPublishConfig {
         }
         if other.index.name_id.is_some() {
             self.index.name_id = other.index.name_id.clone();
+        }
+        if other.kmp.group_id.is_some() {
+            self.kmp.group_id = other.kmp.group_id.clone();
+        }
+        if other.kmp.name_id.is_some() {
+            self.kmp.name_id = other.kmp.name_id.clone();
+        }
+        if other.kmp.dependencies.is_some() {
+            self.kmp.dependencies = other.kmp.dependencies.clone();
         }
     }
 
@@ -238,6 +281,28 @@ impl VariantPublishConfig {
             let value = toml::Value::String(index_package.clone());
             set_toml_value(raw, &["publish", "index", "name_id"], value.clone());
             set_toml_value(raw, &["publish", "index", "package"], value);
+        }
+        if let Some(group_id) = &self.kmp.group_id {
+            let value = toml::Value::String(group_id.clone());
+            set_toml_value(raw, &["publish", "kmp", "maven", "group_id"], value.clone());
+            set_toml_value(raw, &["publish", "kmp", "group_id"], value);
+        }
+        if let Some(name_id) = &self.kmp.name_id {
+            let value = toml::Value::String(name_id.clone());
+            set_toml_value(raw, &["publish", "kmp", "maven", "artifact_id"], value.clone());
+            set_toml_value(raw, &["publish", "kmp", "artifact_id"], value);
+        }
+        if let Some(dependencies) = self.kmp.dependencies.as_ref() {
+            set_toml_value(
+                raw,
+                &["publish", "kmp", "maven", "dependencies"],
+                dependencies.clone(),
+            );
+            set_toml_value(
+                raw,
+                &["publish", "kmp", "dependencies"],
+                dependencies.clone(),
+            );
         }
         if let Some(dependencies) = self.android.dependencies.as_ref() {
             set_toml_value(
@@ -926,11 +991,19 @@ shared_name_id = "ProbeAShared"
 [variants.a.publish.index]
 name_id = "probe-a"
 
+[variants.a.publish.kmp]
+group_id = "com.example.kmp"
+name_id = "probe-kmp-a"
+dependencies = ["org.example:kmp-a:1.0.0"]
+
 [variants.b.publish.android]
 name_id = "probe-b"
 
 [variants.b.publish.apple]
 name_id = "ProbeB"
+
+[variants.b.publish.kmp]
+name_id = "probe-kmp-b"
 "#,
         );
         let eff = cfg
@@ -942,6 +1015,12 @@ name_id = "ProbeB"
         assert_eq!(eff.apple.name_id.as_deref(), Some("ProbeB"));
         assert_eq!(eff.apple.shared_name_id.as_deref(), Some("ProbeAShared"));
         assert_eq!(eff.index.name_id.as_deref(), Some("probe-a"));
+        assert_eq!(eff.kmp.group_id.as_deref(), Some("com.example.kmp"));
+        assert_eq!(eff.kmp.name_id.as_deref(), Some("probe-kmp-b"));
+        assert_eq!(
+            eff.kmp_dependency_coordinates().unwrap().unwrap(),
+            vec!["org.example:kmp-a:1.0.0"]
+        );
         assert_eq!(
             eff.android_dependency_coordinates().unwrap().unwrap(),
             vec!["org.example:a:1.0.0"]
@@ -976,6 +1055,11 @@ dependencies = ["@example/vpncomm-global:^1.0.0"]
 [variants.global.publish.apple]
 name_id = "ProbeGlobal"
 shared_name_id = "ProbeGlobalShared"
+
+[variants.global.publish.kmp]
+group_id = "com.example.global"
+name_id = "probe-kmp-global"
+dependencies = ["com.example:kmp-global:1.0.0"]
 "#,
         );
         let mut raw: toml::Value = toml::from_str(
@@ -1027,6 +1111,18 @@ shared_pod_name = "ProbeShared"
             raw["publish"]["ohos"]["ohpm"]["dependencies"][0].as_str(),
             Some("@example/vpncomm-global:^1.0.0")
         );
+        assert_eq!(
+            raw["publish"]["kmp"]["maven"]["group_id"].as_str(),
+            Some("com.example.global")
+        );
+        assert_eq!(
+            raw["publish"]["kmp"]["maven"]["artifact_id"].as_str(),
+            Some("probe-kmp-global")
+        );
+        assert_eq!(
+            raw["publish"]["kmp"]["maven"]["dependencies"][0].as_str(),
+            Some("com.example:kmp-global:1.0.0")
+        );
     }
 
     #[test]
@@ -1046,6 +1142,11 @@ dependencies = ["com.example:base:1.0.0"]
 package = "@example/probe"
 dependencies = [{ name = "@example/base", version = "^1.0.0" }]
 
+[publish.kmp.maven]
+group_id = "com.example.kmp"
+artifact_id = "probe-kmp"
+dependencies = [{ group = "com.example", artifact = "kmp-base", version = "1.0.0" }]
+
 [variants.global.publish.android]
 channel_desc = "global"
 
@@ -1060,6 +1161,12 @@ dependencies = ["@example/global:^2.0.0"]
         assert_eq!(effective.android.name_id.as_deref(), Some("probe"));
         assert_eq!(effective.android.channel_desc.as_deref(), Some("global"));
         assert_eq!(effective.ohos.name_id.as_deref(), Some("@example/probe-global"));
+        assert_eq!(effective.kmp.group_id.as_deref(), Some("com.example.kmp"));
+        assert_eq!(effective.kmp.name_id.as_deref(), Some("probe-kmp"));
+        assert_eq!(
+            effective.kmp_dependency_coordinates().unwrap().unwrap(),
+            vec!["com.example:kmp-base:1.0.0"]
+        );
         assert_eq!(
             effective.android_dependency_coordinates().unwrap().unwrap(),
             vec!["com.example:base:1.0.0"]
@@ -1087,6 +1194,11 @@ dependencies = [
 dependencies = [
   { name = "@example/vpncomm-global", version = "^1.0.0" },
 ]
+
+[variants.global.publish.kmp]
+dependencies = [
+  { group = "com.example", artifact = "kmp-global", version = "1.0.0" },
+]
 "#,
         );
         let eff = cfg
@@ -1102,6 +1214,10 @@ dependencies = [
                 "@example/vpncomm-global".to_string(),
                 "^1.0.0".to_string()
             )]
+        );
+        assert_eq!(
+            eff.kmp_dependency_coordinates().unwrap().unwrap(),
+            vec!["com.example:kmp-global:1.0.0"]
         );
     }
 }
