@@ -197,6 +197,28 @@ fn generated_registry_lock_can_be_refetched_without_any_lock_changes() {
 }
 
 #[test]
+fn registry_archive_reuses_global_packages_cache_after_clearing_deps() {
+    let fixture = Fixture::new();
+    success(fixture.fetch(&[]));
+    let before = fixture.lock();
+    fs::remove_dir_all(fixture.consumer.join(".ccgo/deps")).unwrap();
+    fs::remove_file(&fixture.archive).unwrap();
+    success(fixture.fetch(&["--locked"]));
+    assert_eq!(fixture.payload(), "original");
+    assert_eq!(fixture.lock(), before);
+    let cached_tree = fixture
+        .tmp
+        .path()
+        .join("home/packages/leaf/1.0.0/payload.txt");
+    assert_eq!(fs::read_to_string(&cached_tree).unwrap(), "original");
+    assert!(fixture
+        .tmp
+        .path()
+        .join("home/packages/leaf/1.0.0.archive.zip")
+        .is_file());
+}
+
+#[test]
 fn yank_excludes_new_resolution_but_preserves_locked_retrieval() {
     let fixture = Fixture::new();
     success(fixture.fetch(&[]));

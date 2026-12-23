@@ -25,6 +25,9 @@ mod registry_locked;
 #[path = "fetch_install.rs"]
 mod installation;
 
+#[path = "fetch_download.rs"]
+mod download;
+
 #[path = "fetch_pending.rs"]
 mod pending;
 
@@ -109,6 +112,12 @@ struct GitInfo {
     dirty: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RegistryArchiveMarker {
+    schema: u32,
+    checksum: String,
+}
+
 struct EffectiveSource<'a> {
     path: Option<&'a str>,
     git: Option<&'a str>,
@@ -124,6 +133,7 @@ struct FetchContext<'a> {
     completed: Vec<String>,
     deps_dir: &'a Path,
     overlay_variants: &'a [String],
+    revalidate_package_cache: bool,
 }
 
 /// Return the names of declared dependencies whose install directory is absent.
@@ -206,6 +216,9 @@ impl FetchCommand {
 
         self.clean_global_cache(&ccgo_home)?;
         let _home_guard = crate::registry::cache_access::home_lock(&ccgo_home, false)?;
+        if let Err(error) = Self::cleanup_stale_downloads(&ccgo_home) {
+            eprintln!("⚠️  Warning: Failed to clean stale partial downloads: {error}");
+        }
 
         // Load CCGO.toml
         println!("\n📖 Reading dependencies from CCGO.toml...");
@@ -303,6 +316,7 @@ impl FetchCommand {
             completed: Vec::new(),
             deps_dir: &deps_dir,
             overlay_variants,
+            revalidate_package_cache: false,
         };
         let (installed_count, failed_count) =
             self.install_batch(&deps_to_process, &mut lockfile, context);
@@ -518,6 +532,8 @@ impl FetchCommand {
         fs::create_dir_all(deps_dir).context("Failed to create dependency directory")?;
 
         let install_path = deps_dir.join(&dep.name);
+        let pending_before = pending::exists(project_dir, &dep.name)?;
+        context.revalidate_package_cache = pending_before;
 
         if self.locked {
             let locked = locked.ok_or_else(|| {
@@ -783,6 +799,7 @@ impl FetchCommand {
         let ccgo_home = context.ccgo_home;
         let config = context.config;
         let registries = &mut *context.registries;
+        let revalidate_package_cache = context.revalidate_package_cache;
         // Install based on effective source type
         if let Some(path) = source.path {
             // Local path dependency
@@ -806,7 +823,13 @@ impl FetchCommand {
             // published archive (or fall back to git+tag clone when the index
             // entry has no archive_url). Preferred over the local-cache
             // fallback below.
-            self.install_from_registry(dep, &resolved, install_path, ccgo_home)
+            self.install_from_registry(
+                dep,
+                &resolved,
+                install_path,
+                ccgo_home,
+                revalidate_package_cache,
+            )
         } else if !dep.version.is_empty() {
             // Name + version only. Resolve from the global packages cache
             // populated by `ccgo install` in the source project. This mirrors
@@ -968,9 +991,23 @@ impl FetchCommand {
             "zip"
         };
 
-        let bytes = if is_remote {
+        let temp_dir = if is_remote {
             println!("   Downloading {} archive...", fmt);
-            Self::download_zip(zip_source)?
+            let temp_dir = tempfile::tempdir().context("Failed to create temporary directory")?;
+            let archive_name = if Self::is_tar_gz(zip_source) {
+                "archive.tar.gz"
+            } else {
+                "archive.zip"
+            };
+            let archive_path = temp_dir.path().join(archive_name);
+            download::download_to_path(zip_source, &archive_path)?;
+            Some((temp_dir, archive_path))
+        } else {
+            None
+        };
+        let local_archive = temp_dir.as_ref().map(|(_, path)| path.clone());
+        let local_path = if let Some(path) = local_archive {
+            path
         } else {
             // Strip optional file:// scheme, then resolve absolute vs relative.
             let path_str = zip_source.strip_prefix("file://").unwrap_or(zip_source);
@@ -983,18 +1020,19 @@ impl FetchCommand {
                 anyhow::bail!("Archive file not found: {}", local_path.display());
             }
             println!("   Reading local {}: {}", fmt, local_path.display());
-            fs::read(&local_path).context("Failed to read archive file")?
+            local_path
         };
 
         println!("   Extracting to {}...", install_path.display());
         installation::replace(install_path, |candidate| {
             fs::create_dir_all(candidate)?;
             if Self::is_tar_gz(zip_source) {
-                Self::extract_tar_gz(&bytes, candidate)
+                Self::extract_tar_gz_file(&local_path, candidate)
             } else {
-                Self::extract_zip(&bytes, candidate)
+                Self::extract_zip_file(&local_path, candidate)
             }
         })?;
+        drop(temp_dir);
 
         println!("   ✓ Installed to {}", install_path.display());
 
@@ -1109,9 +1147,17 @@ impl FetchCommand {
         resolved: &crate::registry::ResolvedRegistryDep,
         install_path: &Path,
         ccgo_home: &Path,
+        revalidate_package_cache: bool,
     ) -> Result<LockedPackage> {
         if let Some(archive_url) = resolved.version_entry.archive_url.as_deref() {
-            return self.install_from_registry_archive(dep, resolved, archive_url, install_path);
+            return self.install_from_registry_archive(
+                dep,
+                resolved,
+                archive_url,
+                install_path,
+                ccgo_home,
+                revalidate_package_cache,
+            );
         }
 
         if !resolved.package_repository.is_empty() {
@@ -1135,6 +1181,8 @@ impl FetchCommand {
         resolved: &crate::registry::ResolvedRegistryDep,
         archive_url: &str,
         install_path: &Path,
+        ccgo_home: &Path,
+        revalidate_package_cache: bool,
     ) -> Result<LockedPackage> {
         println!(
             "📦 Resolving {} {} via registry '{}' (archive)",
@@ -1149,13 +1197,22 @@ impl FetchCommand {
             );
         }
 
-        let bytes = Self::fetch_archive_bytes(archive_url)?;
-        Self::verify_archive_checksum(resolved, &bytes)?;
-        installation::replace(install_path, |candidate| {
-            fs::create_dir_all(candidate)?;
-            Self::extract_zip(&bytes, candidate)
-        })?;
+        let _cache_lock = Self::package_cache_lock(
+            ccgo_home,
+            &resolved.package_name,
+            &resolved.version_entry.version,
+        )?;
+        let refresh_from_remote = self.force || (self.locked && install_path.exists());
+        let (cached_tree, checksum) = self.prepare_registry_archive_cache(
+            ccgo_home,
+            resolved,
+            archive_url,
+            revalidate_package_cache,
+            refresh_from_remote,
+        )?;
 
+        println!("   Linking from packages cache…");
+        Self::link_validated_checkout(&cached_tree, install_path, self.copy)?;
         println!("   ✓ Installed to {}", install_path.display());
 
         Ok(LockedPackage {
@@ -1163,7 +1220,7 @@ impl FetchCommand {
             variants: vec![],
             version: resolved.version_entry.version.clone(),
             source: format!("registry+{}", resolved.registry_url),
-            checksum: Some(format!("sha256:{:x}", Sha256::digest(&bytes))),
+            checksum: Some(checksum),
             dependencies: vec![],
             git: None,
             installed_at: Some(chrono::Local::now().to_rfc3339()),
@@ -1214,18 +1271,12 @@ impl FetchCommand {
         Ok(locked)
     }
 
-    /// Fetch raw archive bytes from an `archive_url`. Supports `https://`,
-    /// `http://`, and `file://` schemes.
-    fn fetch_archive_bytes(archive_url: &str) -> Result<Vec<u8>> {
+    /// Fetch an archive into `part_path`, using the robust HTTP downloader
+    /// for remote URLs and copying absolute `file://` paths.
+    fn fetch_archive_to_path(archive_url: &str, part_path: &Path) -> Result<()> {
         if archive_url.starts_with("http://") || archive_url.starts_with("https://") {
-            Self::download_zip(archive_url)
+            download::download_to_path(archive_url, part_path)
         } else if let Some(path_str) = archive_url.strip_prefix("file://") {
-            // Reject relative paths early: `file://relative/foo.zip` would
-            // silently resolve against the process cwd and read a wrong
-            // file. The index publisher must always emit absolute paths
-            // (or http(s) URLs) — there is no useful base path to resolve
-            // against here, since `archive_url` flows through the index
-            // entry without any context about who wrote it.
             let path = Path::new(path_str);
             if !path.is_absolute() {
                 anyhow::bail!(
@@ -1234,23 +1285,251 @@ impl FetchCommand {
                     archive_url
                 );
             }
-            std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))
+            if let Some(parent) = part_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let _ = fs::remove_file(part_path);
+            fs::copy(path, part_path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            Ok(())
         } else {
-            anyhow::bail!("unsupported archive_url scheme: {}", archive_url);
+            anyhow::bail!("unsupported archive_url scheme: {}", archive_url)
         }
     }
 
+    fn package_cache_lock(
+        ccgo_home: &Path,
+        package_name: &str,
+        version: &str,
+    ) -> Result<crate::registry::cache_access::CacheLock> {
+        let lock_root = crate::registry::cache_access::lock_directory(ccgo_home)?;
+        let cache_key = format!(
+            "package-{:x}.lock",
+            md5::compute(format!("{}@{}", package_name.to_lowercase(), version))
+        );
+        crate::registry::cache_access::CacheLock::acquire(&lock_root.join(cache_key), true)
+    }
+
+    fn cleanup_stale_downloads(ccgo_home: &Path) -> Result<()> {
+        let packages = ccgo_home.join("packages");
+        if !packages.is_dir() {
+            return Ok(());
+        }
+        for package_entry in fs::read_dir(&packages)? {
+            let package_entry = package_entry?;
+            if !package_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let package_name = package_entry.file_name().to_string_lossy().into_owned();
+            for entry in fs::read_dir(package_entry.path())? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(file_name) = file_name.to_str() else {
+                    continue;
+                };
+                let Some(version) = file_name
+                    .strip_prefix('.')
+                    .and_then(|name| name.strip_suffix(".download.part"))
+                else {
+                    continue;
+                };
+                let path = entry.path();
+                if !Self::stale_partial(&path) {
+                    continue;
+                }
+                let _lock = Self::package_cache_lock(ccgo_home, &package_name, version)?;
+                if Self::stale_partial(&path) {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stale_partial(path: &Path) -> bool {
+        fs::metadata(path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > download::STALE_PARTIAL_AGE)
+    }
+
+    fn prepare_registry_archive_cache(
+        &self,
+        ccgo_home: &Path,
+        resolved: &crate::registry::ResolvedRegistryDep,
+        archive_url: &str,
+        revalidate_tree: bool,
+        refresh_from_remote: bool,
+    ) -> Result<(PathBuf, String)> {
+        let package_dir = ccgo_home
+            .join("packages")
+            .join(resolved.package_name.to_lowercase());
+        fs::create_dir_all(&package_dir)
+            .with_context(|| format!("Failed to create {}", package_dir.display()))?;
+        let version = &resolved.version_entry.version;
+        let tree = package_dir.join(version);
+        let archive = package_dir.join(format!("{version}.archive.zip"));
+        let marker_path = package_dir.join(format!("{version}.archive.json"));
+        let part = package_dir.join(format!(".{version}.download.part"));
+        let expected = resolved.version_entry.checksum.as_deref();
+
+        if !refresh_from_remote {
+            if let Some(checksum) =
+                Self::cached_registry_checksum(&tree, &archive, &marker_path, expected)
+            {
+                if !tree.is_dir() || revalidate_tree {
+                    if archive.is_file() {
+                        Self::extract_cached_registry_archive(&tree, &archive)?;
+                        return Ok((tree, checksum));
+                    }
+                } else {
+                    return Ok((tree, checksum));
+                }
+            }
+        }
+
+        if refresh_from_remote {
+            let _ = fs::remove_file(&part);
+        }
+        let checksum = self.refresh_registry_archive_cache(
+            resolved,
+            archive_url,
+            &part,
+            &tree,
+            &archive,
+            &marker_path,
+        )?;
+        Ok((tree, checksum))
+    }
+
+    fn cached_registry_checksum(
+        tree: &Path,
+        archive: &Path,
+        marker_path: &Path,
+        expected: Option<&str>,
+    ) -> Option<String> {
+        let marker = Self::read_registry_archive_marker(marker_path)?;
+        if !expected.map_or(true, |checksum| checksum == marker.checksum) {
+            return None;
+        }
+        if !tree.is_dir() && !archive.is_file() {
+            return None;
+        }
+        Some(marker.checksum)
+    }
+
+    fn extract_cached_registry_archive(tree: &Path, archive: &Path) -> Result<()> {
+        println!("   Extracting cached archive…");
+        installation::replace(tree, |candidate| {
+            fs::create_dir_all(candidate)?;
+            Self::extract_zip_file(archive, candidate)
+        })
+    }
+
+    fn refresh_registry_archive_cache(
+        &self,
+        resolved: &crate::registry::ResolvedRegistryDep,
+        archive_url: &str,
+        part: &Path,
+        tree: &Path,
+        archive: &Path,
+        marker_path: &Path,
+    ) -> Result<String> {
+        println!("   Downloading archive…");
+        Self::fetch_archive_to_path(archive_url, part)?;
+        let actual = Self::sha256_file(part)?;
+        if let Err(error) = Self::verify_archive_checksum(resolved, &actual) {
+            let _ = fs::remove_file(part);
+            return Err(error);
+        }
+
+        let extracted = installation::replace(tree, |candidate| {
+            fs::create_dir_all(candidate)?;
+            Self::extract_zip_file(part, candidate)
+        });
+        if let Err(error) = extracted {
+            let _ = fs::remove_file(part);
+            return Err(error);
+        }
+        Self::publish_cached_file(part, archive)?;
+        Self::write_registry_archive_marker(marker_path, &actual)?;
+        println!("   Cached archive at {}", archive.display());
+        Ok(actual)
+    }
+
+    fn read_registry_archive_marker(path: &Path) -> Option<RegistryArchiveMarker> {
+        let marker: RegistryArchiveMarker = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        if marker.schema != 1 || !marker.checksum.starts_with("sha256:") {
+            return None;
+        }
+        Some(marker)
+    }
+
+    fn write_registry_archive_marker(path: &Path, checksum: &str) -> Result<()> {
+        use std::io::Write;
+        let marker = RegistryArchiveMarker {
+            schema: 1,
+            checksum: checksum.to_owned(),
+        };
+        let parent = path.parent().context("Archive marker has no parent")?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&serde_json::to_vec(&marker)?)?;
+        file.as_file().sync_all()?;
+        file.persist(path)
+            .map_err(|error| error.error)
+            .context("Failed to publish archive cache marker")?;
+        Ok(())
+    }
+
+    fn publish_cached_file(from: &Path, to: &Path) -> Result<()> {
+        if let Err(first) = fs::rename(from, to) {
+            if to.exists() {
+                fs::remove_file(to).with_context(|| {
+                    format!("Failed to replace cached archive {}", to.display())
+                })?;
+                fs::rename(from, to).with_context(|| {
+                    format!("Failed to publish cached archive {}", to.display())
+                })?;
+            } else {
+                return Err(first)
+                    .with_context(|| format!("Failed to publish cached archive {}", to.display()));
+            }
+        }
+        Ok(())
+    }
+
+    fn sha256_file(path: &Path) -> Result<String> {
+        use std::io::Read;
+        let mut file = fs::File::open(path)
+            .with_context(|| format!("Failed to open archive {}", path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .with_context(|| format!("Failed to read archive {}", path.display()))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(format!("sha256:{:x}", hasher.finalize()))
+    }
+
     /// Verify the SHA-256 checksum recorded in the index against the
-    /// downloaded archive bytes. No-op when the index doesn't record one.
+    /// downloaded archive. No-op when the index doesn't record one.
     fn verify_archive_checksum(
         resolved: &crate::registry::ResolvedRegistryDep,
-        bytes: &[u8],
+        actual: &str,
     ) -> Result<()> {
         let Some(expected) = &resolved.version_entry.checksum else {
             return Ok(());
         };
-        let actual = format!("sha256:{:x}", Sha256::digest(bytes));
-        if &actual != expected {
+        if expected != actual {
             anyhow::bail!(
                 "checksum mismatch for {} {}: index says {}, downloaded {}",
                 resolved.package_name,
@@ -1262,24 +1541,25 @@ impl FetchCommand {
         Ok(())
     }
 
-    /// Download a ZIP from a URL, returning its bytes
-    fn download_zip(url: &str) -> Result<Vec<u8>> {
-        let response = reqwest::blocking::get(url)
-            .with_context(|| format!("Failed to download ZIP from {}", url))?;
-        if !response.status().is_success() {
-            anyhow::bail!("HTTP {} downloading ZIP from {}", response.status(), url);
-        }
-        let bytes = response
-            .bytes()
-            .context("Failed to read download response")?;
-        Ok(bytes.to_vec())
-    }
-
     /// Extract a ZIP archive (bytes) to the target directory, preserving paths
+    #[cfg(test)]
     fn extract_zip(zip_bytes: &[u8], target_dir: &Path) -> Result<()> {
         use std::io::Cursor;
-        let cursor = Cursor::new(zip_bytes);
-        let mut archive = zip::ZipArchive::new(cursor).context("Failed to open ZIP archive")?;
+        Self::extract_zip_reader(Cursor::new(zip_bytes), target_dir)
+    }
+
+    fn extract_zip_file(path: &Path, target_dir: &Path) -> Result<()> {
+        use std::io::BufReader;
+        let file = fs::File::open(path)
+            .with_context(|| format!("Failed to open ZIP archive: {}", path.display()))?;
+        Self::extract_zip_reader(BufReader::new(file), target_dir)
+    }
+
+    fn extract_zip_reader<R: std::io::Read + std::io::Seek>(
+        reader: R,
+        target_dir: &Path,
+    ) -> Result<()> {
+        let mut archive = zip::ZipArchive::new(reader).context("Failed to open ZIP archive")?;
 
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
@@ -1310,11 +1590,22 @@ impl FetchCommand {
     }
 
     /// Extract a tar.gz archive (bytes) to the target directory, preserving paths
+    #[cfg(test)]
     fn extract_tar_gz(bytes: &[u8], target_dir: &Path) -> Result<()> {
         use flate2::read::GzDecoder;
+        Self::extract_tar_gz_reader(GzDecoder::new(bytes), target_dir)
+    }
+
+    fn extract_tar_gz_file(path: &Path, target_dir: &Path) -> Result<()> {
+        use flate2::read::GzDecoder;
+        let file = fs::File::open(path)
+            .with_context(|| format!("Failed to open tar.gz archive: {}", path.display()))?;
+        Self::extract_tar_gz_reader(GzDecoder::new(file), target_dir)
+    }
+
+    fn extract_tar_gz_reader<R: std::io::Read>(decoder: R, target_dir: &Path) -> Result<()> {
         use tar::Archive;
 
-        let decoder = GzDecoder::new(bytes);
         let mut archive = Archive::new(decoder);
 
         for entry in archive.entries().context("Failed to read tar.gz entries")? {
@@ -1726,6 +2017,7 @@ impl FetchCommand {
             completed: Vec::new(),
             deps_dir: &deps_dir,
             overlay_variants,
+            revalidate_package_cache: false,
         };
         let (installed_count, failed_count) =
             self.install_batch(&deps_to_process, &mut lockfile, context);

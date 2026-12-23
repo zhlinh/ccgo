@@ -77,6 +77,7 @@ impl FetchCommand {
                 package.repository,
                 version,
                 install_path,
+                ccgo_home,
             )?;
         }
 
@@ -84,6 +85,7 @@ impl FetchCommand {
         Ok(locked.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn install_locked_archive(
         &self,
         dep: &DependencyConfig,
@@ -92,6 +94,7 @@ impl FetchCommand {
         repository: String,
         version: crate::registry::VersionEntry,
         install_path: &Path,
+        ccgo_home: &Path,
     ) -> Result<()> {
         if let Some(checksum) = version.checksum.as_deref() {
             if Some(checksum) != locked.checksum.as_deref() {
@@ -115,7 +118,7 @@ impl FetchCommand {
         };
         // Missing or rewritten index metadata must never replace the lock's content anchor.
         resolved.version_entry.checksum = locked.checksum.clone();
-        self.install_from_registry_archive(dep, &resolved, &url, install_path)?;
+        self.install_from_registry_archive(dep, &resolved, &url, install_path, ccgo_home, false)?;
         Ok(())
     }
 }

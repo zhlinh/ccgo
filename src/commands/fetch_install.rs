@@ -1,9 +1,44 @@
 //! Prepare replacements without touching the installed dependency.
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 
 const RECEIPT: &str = "transaction.json";
+const IO_RETRY_ATTEMPTS: usize = 6;
+const IO_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
+
+fn is_transient_lock_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn retry_transient<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut delay = IO_RETRY_BASE_DELAY;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient_lock_error(&error) && attempt < IO_RETRY_ATTEMPTS => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(500));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,11 +131,11 @@ fn recover_one(parent: &Path, staging: &Path) -> Result<()> {
     let destination = parent.join(&receipt.destination);
     let backup = staging.join("previous");
     if !present(&destination)? && present(&backup)? {
-        fs::rename(&backup, &destination)
+        retry_transient(|| fs::rename(&backup, &destination))
             .with_context(|| format!("Failed to restore {}", destination.display()))?;
     }
     // An existing destination is either the untouched old tree or published new tree.
-    fs::remove_dir_all(staging).with_context(|| {
+    retry_transient(|| fs::remove_dir_all(staging)).with_context(|| {
         format!(
             "Failed to clean recovered installation: {}",
             staging.display()
@@ -117,7 +152,11 @@ pub(super) fn replace(destination: &Path, prepare: impl FnOnce(&Path) -> Result<
         .tempdir_in(parent)?;
     write_receipt(staging.path(), destination)?;
     let candidate = staging.path().join("new");
-    prepare(&candidate)?;
+    if let Err(error) = prepare(&candidate) {
+        let staging = staging.keep();
+        let _ = retry_transient(|| fs::remove_dir_all(&staging));
+        return Err(error);
+    }
     // After this point, only explicit recovery may remove a backup.
     let staging = staging.keep();
     let result = publish(destination, &candidate, &staging.join("previous"));
@@ -129,11 +168,13 @@ pub(super) fn replace(destination: &Path, prepare: impl FnOnce(&Path) -> Result<
 
 fn publish(destination: &Path, candidate: &Path, backup: &Path) -> Result<()> {
     if present(destination)? {
-        fs::rename(destination, backup).context("Failed to back up installed dependency")?;
+        retry_transient(|| fs::rename(destination, backup))
+            .context("Failed to back up installed dependency")?;
     }
     #[cfg(test)]
     crash_checkpoint("backed-up");
-    fs::rename(candidate, destination).context("Failed to publish prepared dependency")?;
+    retry_transient(|| fs::rename(candidate, destination))
+        .context("Failed to publish prepared dependency")?;
     #[cfg(test)]
     crash_checkpoint("published");
     Ok(())
