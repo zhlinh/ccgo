@@ -1,6 +1,9 @@
 # Rust build artifacts
 /target/
 /build/
+
+# Python/maturin build output
+/dist/
 **/*.rs.bk
 *.pdb
 

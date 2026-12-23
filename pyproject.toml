@@ -41,3 +41,5 @@ Documentation = "https://github.com/zhlinh/ccgo#readme"
 bindings = "bin"
 # Strip debug symbols for smaller binaries
 strip = true
+# Never include local build output in the source distribution.
+exclude = ["dist/**", "target/**"]
