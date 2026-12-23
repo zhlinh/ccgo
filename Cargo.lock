@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "ccgo"
-version = "3.11.6"
+version = "3.11.7"
 dependencies = [
  "anyhow",
  "assert_cmd",
