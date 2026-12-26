@@ -21,7 +21,7 @@ Build any platform from any OS using Docker:
 ccgo build linux --docker
 
 # Build for OpenWrt (from macOS/Windows/Linux)
-# Default: mipsel_24kc + aarch64
+# Default: aarch64
 ccgo build openwrt --docker
 
 # Build for OpenWrt with specific architectures
@@ -47,7 +47,7 @@ because its cross-compilers target glibc — those binaries won't run on OpenWrt
 
 | `--arch` value | Toolchain triple | Typical hardware |
 |---|---|---|
-| `mipsel_24kc` (default) | `mipsel-linux-musl` | TP-Link, Netgear, Asus older models |
+| `mipsel_24kc` | `mipsel-linux-musl` | TP-Link, Netgear, Asus older models |
 | `mips_24kc` | `mips-linux-musl` | Big-endian MIPS routers |
 | `arm_cortex_a7` | `arm-linux-musleabihf` | ARM routers (Cortex-A7, NEON) |
 | `aarch64` (default) | `aarch64-linux-musl` | Modern 64-bit ARM routers |

@@ -228,7 +228,7 @@ impl OpenwrtBuilder {
 
 fn resolve_arches(ctx: &BuildContext) -> Vec<String> {
     if ctx.options.architectures.is_empty() {
-        vec!["mipsel_24kc".to_string(), "aarch64".to_string()]
+        vec!["aarch64".to_string()]
     } else {
         ctx.options.architectures.clone()
     }
@@ -240,7 +240,7 @@ impl PlatformBuilder for OpenwrtBuilder {
     }
 
     fn default_architectures(&self) -> Vec<String> {
-        vec!["mipsel_24kc".to_string(), "aarch64".to_string()]
+        vec!["aarch64".to_string()]
     }
 
     fn validate_prerequisites(&self, ctx: &BuildContext) -> Result<()> {
@@ -338,5 +338,15 @@ impl PlatformBuilder for OpenwrtBuilder {
 impl Default for OpenwrtBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_aarch64() {
+        assert_eq!(OpenwrtBuilder::new().default_architectures(), vec!["aarch64"]);
     }
 }

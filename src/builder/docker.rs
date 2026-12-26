@@ -587,7 +587,7 @@ impl DockerBuilder {
                 )
             }
             BuildTarget::Openwrt => {
-                let arch = arch_arg(&self.ctx.options, Some("mipsel_24kc,aarch64"));
+                let arch = arch_arg(&self.ctx.options, Some("aarch64"));
                 format!(
                     "{} && {} build openwrt --build-as {}{}{}",
                     setup_cmd, ccgo_bin, link_type, arch, option_args
@@ -711,7 +711,7 @@ fn default_architectures(platform: &str, options: &BuildOptions) -> Vec<String> 
 
     let arches: &[&str] = match platform {
         "android" => &["armeabi-v7a", "arm64-v8a", "x86_64"],
-        "openwrt" => &["mipsel_24kc", "aarch64"],
+        "openwrt" => &["aarch64"],
         "windows" => &["x86_64", "aarch64"],
         "linux" => &["x86_64"],
         "macos" => &["x86_64", "arm64"],
@@ -939,6 +939,16 @@ mod tests {
             " --arch arm64-v8a,x86_64"
         );
         assert_eq!(arch_arg(&options, None), "");
+    }
+
+    #[test]
+    fn openwrt_docker_defaults_to_aarch64() {
+        let options = BuildOptions {
+            target: BuildTarget::Openwrt,
+            ..Default::default()
+        };
+        assert_eq!(arch_arg(&options, Some("aarch64")), " --arch aarch64");
+        assert_eq!(default_architectures("openwrt", &options), vec!["aarch64"]);
     }
 
     #[test]
